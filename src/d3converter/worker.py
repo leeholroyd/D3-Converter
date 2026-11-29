@@ -20,13 +20,19 @@ log = logging.getLogger(__name__)
 
 def process(path: str, s: Settings) -> tuple[str, str]:
     """Returns (status, detail). Does not talk to Sonarr/Radarr."""
+    log.info("probing %s", path)
     info = probe(path)
+    log.info("found %d audio, %d subtitle tracks; video %s, %.0f min, %.2f GB",
+             len(info.of("audio")), len(info.of("subtitle")), info.video.codec if info.video else "none",
+             info.duration / 60, info.size / 1e9)
     if info.already_processed:
         return "skipped", "already processed"
 
+    log.info("detecting audio languages (Whisper)")
     a = s.raw.get("audio", {})
     audio_langs = language.detect_audio(info, a.get("whisper_model", "small"), a.get("english_threshold", 0.6),
                                         a.get("sample_seconds", 30), a.get("sample_points", [0.1, 0.4, 0.7]))
+    log.info("detecting subtitle languages")
     sub_langs = {st.index: language.detect_subtitle(info, st) for st in info.of("subtitle")}
     plan = make_plan(info, audio_langs, sub_langs)
     log.info("plan for %s: %s", path, plan)
@@ -37,6 +43,7 @@ def process(path: str, s: Settings) -> tuple[str, str]:
         return "skipped", plan.reason
 
     out = encode.run(info, plan, s.raw.get("video", {}))
+    log.info("verifying output (full decode check, this takes a few minutes)")
     try:
         new = verify(info, out, plan, s.raw.get("verify", {}))
     except VerifyError as e:
