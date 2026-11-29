@@ -59,4 +59,4 @@ fi
 IP=$(pct exec "$CTID" -- hostname -I | awk '{print $1}')
 echo
 echo "Done: CT $CTID ($NAME) at $IP, render GID $RENDER_GID"
-echo "Set RENDER_GID=$RENDER_GID in .env"
+echo "Next: add this LXC to Komodo and deploy the stack (docs/KOMODO.md)."

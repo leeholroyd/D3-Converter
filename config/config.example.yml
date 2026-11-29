@@ -1,4 +1,4 @@
-# Copy to config.yml
+# Optional. Copy to config.yml (CONFIG_DIR, mounted at /config). Values shown are the defaults.
 listen_port: 8585
 
 # Map paths as Sonarr/Radarr see them to paths inside this container.
@@ -13,10 +13,10 @@ audio:
   sample_points: [0.10, 0.40, 0.70]
 
 subtitles:
-  keep_untagged_image_subs: false
+  keep_untagged_image_subs: false   # image subs (PGS/VobSub) can't be read; keep untagged ones too?
 
 video:
-  encoder: hevc_qsv           # falls back to hevc_vaapi
+  encoder: hevc_qsv           # tries full GPU, then CPU decode + QSV encode, then hevc_vaapi
   preset: slow
   global_quality: 22          # lower = better quality / bigger file
   ten_bit: true

@@ -35,7 +35,8 @@ jobs:
             type=sha,prefix=sha-
             type=semver,pattern={{version}}
             type=ref,event=pr
-      - uses: docker/build-push-action@v6
+      - id: build
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
@@ -43,3 +44,15 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          # Attach an SBOM and build provenance to the pushed image (viewable with
+          # `docker buildx imagetools inspect <image> --format '{{ json .SBOM }}'`).
+          sbom: true
+          provenance: mode=max
+      # Also save a readable SPDX SBOM of the pushed image as a workflow artifact.
+      - uses: anchore/sbom-action@v0
+        if: github.event_name != 'pull_request'
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          artifact-name: d3-converter-sbom.spdx.json
+          upload-release-assets: false

@@ -1,51 +1,82 @@
 # D3 Converter
 
 A small, opinionated media processor for Sonarr and Radarr imports. It is a lightweight
-alternative to Tdarr: no flows or plugins, just one fixed pipeline.
+alternative to Tdarr: no flows or plugins, just one fixed pipeline, run on an Intel iGPU.
 
 For every file Sonarr/Radarr imports it will:
 
-1. Probe the file (codecs, streams, language tags).
-2. Listen to each audio track and detect its real language (tags are often wrong).
-3. Read each text subtitle track and detect its real language.
-4. Keep only English audio and English subtitles.
-5. Re-encode the video to HEVC (x265) on the Intel iGPU, unless it is already HEVC.
-6. Check the new file is smaller, the same length, and decodes cleanly end to end.
-7. Replace the original and tell Sonarr/Radarr to rescan.
+1. **Probe** the file (codecs, streams, language tags).
+2. **Audio:** listen to each audio track with Whisper and detect its real language (tags are often wrong).
+3. **Subtitles:** read each text subtitle track and detect its real language.
+4. **Encode:** keep only English audio and English subtitles, and re-encode the video to HEVC 10-bit
+   on the iGPU (Quick Sync). Video that is already HEVC or AV1 is copied, only the extra tracks are
+   stripped. Audio is always copied untouched.
+5. **Verify:** the new file must be the same length, have the planned tracks, decode cleanly, and
+   (for a re-encode) be at least 10% smaller. If a re-encode saves too little, the original video is
+   kept and only the tracks are stripped.
+6. **Replace** the original and tell Sonarr/Radarr to rescan.
 
-If a file has no real English audio, it is deleted, the release is marked failed
-(blocklisted), and Sonarr/Radarr are asked to search for another copy.
+If every audio track is clearly heard as another language, the file is deleted, the release is
+blocklisted and Sonarr/Radarr search for another copy. If it's borderline (some English heard,
+or too little speech to judge), or the release can't be blocklisted, the file is left alone and
+the job is marked **Needs review**.
 
-- Plan and design: [docs/PLAN.md](docs/PLAN.md)
-- Proxmox LXC + iGPU setup: [docs/LXC_SETUP.md](docs/LXC_SETUP.md)
 - Deploying with Komodo: [docs/KOMODO.md](docs/KOMODO.md)
+- Proxmox LXC + iGPU setup: [docs/LXC_SETUP.md](docs/LXC_SETUP.md)
+- Architecture diagram and reasoning: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Pipeline details and decisions: [docs/PLAN.md](docs/PLAN.md)
 
-## Quick start
+## Deploy
 
-The image is built by GitHub Actions and published to `ghcr.io/leeholroyd/d3-converter`.
+The image is built by GitHub Actions on every push to `main` and published to
+`ghcr.io/leeholroyd/d3-converter:latest`, with an SBOM and build provenance attached (see
+[docs/KOMODO.md](docs/KOMODO.md#sbom)). The normal way to run it is a **Komodo stack**
+pulling that image: see [docs/KOMODO.md](docs/KOMODO.md).
+
+Without Komodo, the same compose file works on its own:
 
 ```bash
 cp .env.example .env              # add Sonarr/Radarr URLs and API keys
 docker compose pull && docker compose up -d
 ```
 
-`config/config.yml` is optional (copy `config/config.example.yml` to tune quality or map
-paths). To build from source instead of pulling:
+To build from source instead of pulling (secondary route, e.g. for testing local changes):
 `docker compose -f docker-compose.yml -f compose.build.yml up -d --build`.
 
-Deploying with Komodo: see [docs/KOMODO.md](docs/KOMODO.md).
+`config/config.yml` is optional. Copy `config/config.example.yml` to tune quality, the minimum
+saving, which codecs are never re-encoded, or path mappings.
 
-Then in Sonarr and Radarr: Settings → Connect → + → Webhook
-- URL: `http://<lxc-ip>:8585/webhook/sonarr` (or `/webhook/radarr`)
-- Triggers: On Import, On Upgrade
+Check the GPU from inside the container:
+
+```bash
+docker exec d3converter d3converter selftest   # all four checks should say OK
+```
+
+## Sonarr and Radarr webhooks
+
+In each app: Settings → Connect → + → Webhook.
+
+- URL: `http://<lxc-ip>:8585/webhook/sonarr` (or `/webhook/radarr`). If `WEBHOOK_TOKEN` is set,
+  add `?token=<value>`.
 - Method: POST
+- Triggers: On Import (On File Import) and On Upgrade
+
+TV (`/mnt/user/TVShows`) and movies (`/mnt/user/Movies`) are both mounted at the same paths
+inside the container. If Sonarr/Radarr see different paths, add `path_mappings` in `config.yml`.
 
 ## Web UI
 
-Open `http://<lxc-ip>:8585/` for a dashboard: space saved, converted / rejected / failed
-counts, the file being processed with its step (e.g. "Step 4/6 · Encoding"), progress and ETA, a box to queue a file by
-path, and a filterable history. From the shell, `d3converter queue <file>...` adds files
-the same way (`d3converter process <file>` still runs one file directly, without the UI).
+Open `http://<lxc-ip>:8585/` for a dashboard: space saved; counts of Converted, Skipped,
+Needs review, Rejected (no English audio) and Failed; the file being processed with its step
+(e.g. "Step 4/6 · Encoding"), progress and ETA; a box to queue a file by path; and a filterable
+history saying what was done to each file.
 
-Start with `DRY_RUN=true` in `.env`. The processor then does everything except
-replacing or deleting files, and logs what it would have done.
+From the shell, `docker exec d3converter d3converter queue <file>...` adds files the same way.
+`d3converter process <file>` runs one file directly in the shell, without the UI or the
+Sonarr/Radarr calls.
+
+## Dry run
+
+Set `DRY_RUN=true` to try it safely: the processor does everything except replacing or
+deleting files and calling Sonarr/Radarr, and the history shows what it would have done.
+The live deployment runs with `DRY_RUN=false`.
