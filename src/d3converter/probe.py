@@ -49,10 +49,14 @@ class MediaInfo:
 
 
 def probe(path: str) -> MediaInfo:
-    out = subprocess.run(
+    proc = subprocess.run(
         ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
-        check=True, capture_output=True, text=True,
-    ).stdout
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe could not read {path}: {proc.stderr.strip() or 'unknown error'}"
+                           " (is this folder mounted in docker-compose.yml?)")
+    out = proc.stdout
     data = json.loads(out)
     streams = [
         Stream(
