@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   path TEXT NOT NULL,
   source TEXT NOT NULL,          -- sonarr | radarr | manual
   payload TEXT NOT NULL,         -- ids needed for rescan / fail
-  status TEXT NOT NULL DEFAULT 'queued',  -- queued|running|done|skipped|failed|no_english
+  status TEXT NOT NULL DEFAULT 'queued',  -- queued|running|done|skipped|failed|no_english|review
   detail TEXT DEFAULT '',
   created TEXT DEFAULT CURRENT_TIMESTAMP,
   updated TEXT DEFAULT CURRENT_TIMESTAMP
@@ -28,7 +28,9 @@ EXTRA_COLUMNS = {
     "progress": "REAL",              # live: encode percent
     "eta": "TEXT DEFAULT ''",        # live: short note for the current step (ETA, "track 2 of 5")
     "started": "TEXT",
+    "attempts": "INTEGER DEFAULT 0",  # times a worker picked the job up; caps crash-restart loops
 }
+MAX_ATTEMPTS = 3
 
 
 class Queue:
@@ -45,6 +47,11 @@ class Queue:
                 if col not in have:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
             if recover:  # only the long-running server owns 'running' jobs
+                # A job still 'running' at startup was interrupted, possibly because it crashed the
+                # container. Retry it, but not forever.
+                self.db.execute("UPDATE jobs SET status='failed', stage='', progress=NULL, eta='', "
+                                "detail='interrupted ' || attempts || ' times (crash or restart); not retrying', "
+                                "updated=CURRENT_TIMESTAMP WHERE status='running' AND attempts>=?", (MAX_ATTEMPTS,))
                 self.db.execute("UPDATE jobs SET status='queued', stage='' WHERE status='running'")
             self.db.commit()
 
@@ -65,7 +72,7 @@ class Queue:
             row = self.db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
             if row:
                 self.db.execute("UPDATE jobs SET status='running', stage='starting', progress=NULL, eta='', "
-                                "started=CURRENT_TIMESTAMP, updated=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
+                                "attempts=COALESCE(attempts,0)+1, started=CURRENT_TIMESTAMP, updated=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
                 self.db.commit()
             return row
 

@@ -12,6 +12,9 @@ from .probe import MediaInfo, Stream
 log = logging.getLogger(__name__)
 
 ENGLISH, NOT_ENGLISH, UNKNOWN = "english", "not_english", "unknown"
+# Average below the threshold, but at least one sample sounded English. Never grounds for deleting.
+MAYBE = "maybe_english"
+ENGLISH_TAGS = {"eng", "en"}
 
 
 @lru_cache(maxsize=1)
@@ -50,8 +53,9 @@ def detect_audio(info: MediaInfo, model: str, threshold: float, seconds: int, po
             audio = _clip(info.path, pos, info.duration * p, seconds)
             if audio.size < 16000 * 3:
                 continue
-            segments, meta = whisper.transcribe(audio, vad_filter=True, without_timestamps=True)
-            next(iter(segments), None)  # force detection to run
+            # Language detection runs inside transcribe(); the segments generator is lazy and
+            # left unread so no actual transcription happens.
+            _segments, meta = whisper.transcribe(audio, vad_filter=True, without_timestamps=True)
             if meta.duration_after_vad and meta.duration_after_vad > 3:
                 all_probs = dict(meta.all_language_probs or [])
                 probs.append(all_probs.get("en", 0.0))
@@ -59,7 +63,12 @@ def detect_audio(info: MediaInfo, model: str, threshold: float, seconds: int, po
             results[stream.index] = UNKNOWN
         else:
             avg = sum(probs) / len(probs)
-            results[stream.index] = ENGLISH if avg >= threshold else NOT_ENGLISH
+            if avg >= threshold:
+                results[stream.index] = ENGLISH
+            elif max(probs) >= threshold:
+                results[stream.index] = MAYBE
+            else:
+                results[stream.index] = NOT_ENGLISH
         log.info("audio stream %s tagged=%s -> %s (%s)", stream.index, stream.language,
                  results[stream.index], [round(x, 2) for x in probs])
     return results
@@ -67,8 +76,10 @@ def detect_audio(info: MediaInfo, model: str, threshold: float, seconds: int, po
 
 @lru_cache(maxsize=1)
 def _lingua():
+    # Low accuracy mode loads only the trigram models, a fraction of the ~1 GB that preloading every
+    # language takes. It is still reliable on the thousands of characters we feed it.
     from lingua import LanguageDetectorBuilder
-    return LanguageDetectorBuilder.from_all_languages().with_preloaded_language_models().build()
+    return LanguageDetectorBuilder.from_all_languages().with_low_accuracy_mode().build()
 
 
 def _sub_texts(path: str, streams: list[Stream], minutes: int = 30) -> dict[int, str]:
@@ -95,7 +106,13 @@ def _sub_texts(path: str, streams: list[Stream], minutes: int = 30) -> dict[int,
         return texts
 
 
-def detect_subtitles(info: MediaInfo) -> dict[int, str]:
+def _by_tag(s: Stream, keep_untagged: bool = False) -> str:
+    if s.language in ENGLISH_TAGS or (keep_untagged and s.language == "und"):
+        return ENGLISH
+    return UNKNOWN
+
+
+def detect_subtitles(info: MediaInfo, keep_untagged_image_subs: bool = False) -> dict[int, str]:
     """Return {stream_index: ENGLISH|NOT_ENGLISH|UNKNOWN} for each subtitle stream."""
     from lingua import Language
     subs = info.of("subtitle")
@@ -104,11 +121,13 @@ def detect_subtitles(info: MediaInfo) -> dict[int, str]:
     for s in subs:
         if not s.is_text_sub:
             # Image subs (PGS/VobSub): trust the tag for now. OCR is a later milestone.
-            results[s.index] = ENGLISH if s.language in {"eng", "en"} else UNKNOWN
+            results[s.index] = _by_tag(s, keep_untagged_image_subs)
         else:
             text = texts.get(s.index, "")
             if len(text) < 200:
-                results[s.index] = UNKNOWN
+                # Too little text to judge, typically forced subs that only cover foreign-language
+                # scenes. Fall back to the tag rather than dropping them.
+                results[s.index] = _by_tag(s)
             else:
                 lang = _lingua().detect_language_of(text)
                 results[s.index] = ENGLISH if lang == Language.ENGLISH else NOT_ENGLISH

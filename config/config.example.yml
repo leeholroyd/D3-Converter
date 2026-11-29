@@ -20,10 +20,14 @@ video:
   preset: slow
   global_quality: 22          # lower = better quality / bigger file
   ten_bit: true
+  skip_codecs: [hevc, av1]    # already efficient: strip tracks only, never re-encode
 
 verify:
   duration_tolerance_seconds: 2
   remux_size_tolerance: 1.01  # remux-only output may be up to 1% larger
+  min_saving: 0.10            # re-encode must be at least 10% smaller, else only strip tracks
 
 no_english_audio:
   action: fail_and_research   # fail_and_research | skip
+  # Only used when every audio track was clearly heard as another language AND the release can be
+  # blocklisted first. Borderline or silent files get status "review" and are never deleted.

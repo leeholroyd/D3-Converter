@@ -39,12 +39,33 @@ def main() -> None:
                 print(f"not found: {path}")
                 continue
             print(("queued: " if q.add(path, "manual", {}) else "already queued: ") + path)
+    elif args.cmd == "process":
         from .worker import process
         print(process(args.path, s))
     elif args.cmd == "selftest":
-        cmd = ["ffmpeg", "-v", "error", "-init_hw_device", "qsv=hw:/dev/dri/renderD128", "-filter_hw_device", "hw",
-               "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24:duration=5",
-               "-vf", "format=p010le,hwupload=extra_hw_frames=64", "-c:v", "hevc_qsv",
-               "-profile:v", "main10", "-f", "null", "-"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        print("hevc_qsv 10-bit encode:", "OK" if r.returncode == 0 else "FAILED\n" + r.stderr)
+        selftest()
+
+
+def selftest() -> None:
+    """Check the three iGPU paths the pipeline uses: 10-bit encode, full-GPU transcode, GPU decode."""
+    import tempfile
+    from .encode import DEVICE
+    hw = ["-init_hw_device", f"qsv=hw:{DEVICE}", "-filter_hw_device", "hw"]
+    hwdec = hw + ["-hwaccel", "qsv", "-hwaccel_device", "hw", "-hwaccel_output_format", "qsv"]
+    with tempfile.TemporaryDirectory() as tmp:
+        h264, hevc = f"{tmp}/t.h264.mkv", f"{tmp}/t.hevc.mkv"
+        checks = [
+            ("hevc_qsv 10-bit encode", ["ffmpeg", "-v", "error", "-y", *hw, "-f", "lavfi",
+             "-i", "testsrc2=size=1920x1080:rate=24:duration=5", "-vf", "format=p010le,hwupload=extra_hw_frames=64",
+             "-c:v", "hevc_qsv", "-profile:v", "main10", "-f", "null", "-"]),
+            ("make H.264 test clip", ["ffmpeg", "-v", "error", "-y", *hw, "-f", "lavfi",
+             "-i", "testsrc2=size=1920x1080:rate=24:duration=5", "-vf", "format=nv12,hwupload=extra_hw_frames=64",
+             "-c:v", "h264_qsv", h264]),
+            ("full-GPU H.264 -> HEVC 10-bit", ["ffmpeg", "-v", "error", "-y", *hwdec, "-c:v", "h264_qsv",
+             "-i", h264, "-vf", "vpp_qsv=format=p010", "-c:v", "hevc_qsv", "-profile:v", "main10", hevc]),
+            ("GPU HEVC 10-bit decode (verify)", ["ffmpeg", "-v", "error", *hwdec, "-c:v", "hevc_qsv",
+             "-i", hevc, "-f", "null", "-"]),
+        ]
+        for name, cmd in checks:
+            r = subprocess.run(cmd, capture_output=True, text=True)
+            print(f"{name}:", "OK" if r.returncode == 0 else "FAILED\n" + r.stderr)

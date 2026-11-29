@@ -38,7 +38,7 @@ td.file{min-width:180px;max-width:340px;word-break:break-word}
 td.detail{max-width:360px;color:var(--muted);word-break:break-word}
 .num{text-align:right;white-space:nowrap}
 .s-done{background:var(--okbg);color:var(--ok)}.s-failed{background:var(--badbg);color:var(--bad)}
-.s-no_english{background:var(--warnbg);color:var(--warn)}.s-running{background:var(--infobg);color:var(--info)}
+.s-no_english,.s-review{background:var(--warnbg);color:var(--warn)}.s-running{background:var(--infobg);color:var(--info)}
 .s-queued,.s-skipped{background:var(--greybg);color:var(--grey)}
 #msg{margin-top:6px;font-size:13px}
 .steps{display:flex;gap:4px;margin:10px 0 2px}
@@ -83,8 +83,8 @@ function runningHtml(j){
     <div><span class="steplabel">Step ${n||"–"}/6 · ${esc(label)}</span>${j.eta?` <span class="muted">· ${esc(j.eta)}</span>`:""}</div>
     ${j.progress!=null?`<div class="bar"><div style="width:${j.progress}%"></div></div><div class="muted">${j.progress.toFixed(1)}%</div>`:""}`;
 }
-const LABEL={done:"Converted",no_english:"Rejected",failed:"Failed",skipped:"Skipped",queued:"Queued",running:"Running"};
-const FILTERS=[["","All"],["done","Converted"],["no_english","Rejected (no English)"],["failed","Failed"],["skipped","Skipped"],["queued","Queued"]];
+const LABEL={done:"Converted",no_english:"Rejected",review:"Needs review",failed:"Failed",skipped:"Skipped",queued:"Queued",running:"Running"};
+const FILTERS=[["","All"],["done","Converted"],["no_english","Rejected (no English)"],["review","Needs review"],["failed","Failed"],["skipped","Skipped"],["queued","Queued"]];
 let filter="";
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -107,7 +107,7 @@ async function refresh(){
     const saved=st.dry_run?st.dry_run_saved_bytes:st.saved_bytes;
     $("tiles").innerHTML=[
       [gb(saved)||"0 GB", st.dry_run?"Would have saved":"Space saved"],
-      [c.done||0,"Converted"],[c.no_english||0,"Rejected (no English)"],[c.failed||0,"Failed"],
+      [c.done||0,"Converted"],[c.no_english||0,"Rejected (no English)"],[c.review||0,"Needs review"],[c.failed||0,"Failed"],
       [c.skipped||0,"Skipped"],[(c.queued||0)+(c.running||0),"Queued / running"]
     ].map(([n,l])=>`<div class="tile"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`).join("");
     $("running").innerHTML=running.length?running.map(runningHtml).join("<hr>"):"Idle";

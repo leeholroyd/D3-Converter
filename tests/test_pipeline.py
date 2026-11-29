@@ -1,0 +1,260 @@
+"""Unit tests plus a few real-ffmpeg checks of the CPU-side paths (no iGPU needed)."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+
+from d3converter import arr as arr_mod
+from d3converter import encode, worker
+from d3converter.jobs import Queue
+from d3converter.language import ENGLISH, MAYBE, NOT_ENGLISH, UNKNOWN, detect_subtitles
+from d3converter.plan import Plan, make_plan
+from d3converter.probe import MediaInfo, Stream, probe
+from d3converter.verify import _read_check
+
+HAVE_FFMPEG = shutil.which("ffmpeg") is not None
+needs_ffmpeg = pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg not installed")
+
+
+def st(index, kind, codec="", lang="und", **raw):
+    return Stream(index, kind, codec, lang, "", raw)
+
+
+def info(*streams, size=1000, path="/x/a.mkv"):
+    return MediaInfo(path, 3600.0, size, list(streams), {})
+
+
+# ---------- plan: delete only on clear evidence ----------
+
+def test_silent_untagged_audio_is_review_not_delete():
+    i = info(st(0, "video", "h264"), st(1, "audio", "aac"))
+    p = make_plan(i, {1: UNKNOWN}, {})
+    assert p.needs_review and not p.no_english_audio
+
+
+def test_borderline_is_review():
+    i = info(st(0, "video", "h264"), st(1, "audio", "aac"), st(2, "audio", "aac"))
+    p = make_plan(i, {1: MAYBE, 2: NOT_ENGLISH}, {})
+    assert p.needs_review and "borderline" in p.reason
+
+
+def test_all_clearly_foreign_is_no_english():
+    i = info(st(0, "video", "h264"), st(1, "audio", "aac", "eng"), st(2, "audio", "aac"))
+    p = make_plan(i, {1: NOT_ENGLISH, 2: NOT_ENGLISH}, {})
+    assert p.no_english_audio and not p.needs_review
+
+
+def test_unknown_but_tagged_english_kept():
+    i = info(st(0, "video", "h264"), st(1, "audio", "aac", "eng"))
+    p = make_plan(i, {1: UNKNOWN}, {})
+    assert p.keep_audio == [1] and p.reencode
+
+
+@pytest.mark.parametrize("codec", ["hevc", "av1"])
+def test_efficient_codecs_not_reencoded(codec):
+    i = info(st(0, "video", codec), st(1, "audio", "aac"), st(2, "audio", "aac"))
+    p = make_plan(i, {1: ENGLISH, 2: NOT_ENGLISH}, {})
+    assert not p.reencode and p.drops_tracks and not p.nothing_to_do
+
+
+# ---------- encode command ----------
+
+def test_full_gpu_path_chosen_for_progressive_h264():
+    v = st(0, "video", "h264", pix_fmt="yuv420p", field_order="progressive")
+    i = info(v, st(1, "audio", "aac"))
+    plan = Plan(keep_audio=[1], reencode=True)
+    assert encode.encode_paths(i, plan, {}) == ["qsv_full", "qsv", "vaapi"]
+    cmd = encode.build_cmd(i, plan, Path("/x/.a.d3tmp"), {}, "qsv_full")
+    assert cmd[cmd.index("-c:v") + 1] == "h264_qsv"            # GPU decoder before -i
+    assert "vpp_qsv=format=p010" in cmd                        # 10-bit conversion on GPU
+    assert "-look_ahead_depth" not in cmd
+
+
+@pytest.mark.parametrize("raw", [dict(pix_fmt="yuv420p10le"), dict(pix_fmt="yuv420p", field_order="tt")])
+def test_cpu_decode_when_gpu_cannot(raw):
+    i = info(st(0, "video", "h264", **raw), st(1, "audio", "aac"))
+    assert encode.encode_paths(i, Plan(keep_audio=[1], reencode=True), {}) == ["qsv", "vaapi"]
+
+
+def test_temp_name_is_hidden_and_not_video():
+    t = encode.temp_path("/tv/Show/S01E01.mkv")
+    assert t.name == ".S01E01.d3tmp" and t.parent == Path("/tv/Show")
+
+
+# ---------- replace safety ----------
+
+def test_replace_refuses_if_original_changed(tmp_path):
+    src = tmp_path / "a.mkv"
+    src.write_bytes(b"x" * 10)
+    i = info(size=10, path=str(src))
+    i.mtime = src.stat().st_mtime
+    out = tmp_path / ".a.d3tmp"
+    out.write_bytes(b"y")
+    src.write_bytes(b"z" * 11)  # Sonarr upgraded it meanwhile
+    with pytest.raises(worker.ReplaceError):
+        worker._replace(i, out)
+    assert src.read_bytes() == b"z" * 11
+
+
+def test_replace_mp4_to_mkv(tmp_path):
+    src = tmp_path / "a.mp4"
+    src.write_bytes(b"x" * 10)
+    i = info(size=10, path=str(src))
+    i.mtime = src.stat().st_mtime
+    out = tmp_path / ".a.d3tmp"
+    out.write_bytes(b"y")
+    worker._replace(i, out)
+    assert not src.exists() and (tmp_path / "a.mkv").read_bytes() == b"y"
+
+
+# ---------- Sonarr / Radarr ----------
+
+def _fake_arr(handler):
+    a = arr_mod.Arr("sonarr", "http://sonarr", "k")
+    a.client = httpx.Client(base_url="http://sonarr/api/v3", transport=httpx.MockTransport(handler))
+    return a
+
+
+def test_fail_and_research_sends_numeric_event_type_and_blocklists_first():
+    calls = []
+
+    def handler(req):
+        calls.append((req.method, req.url.path, dict(req.url.params)))
+        if req.url.path.endswith("/history"):
+            return httpx.Response(200, json={"records": [{"id": 7, "downloadId": "D", "eventType": "grabbed"}]})
+        return httpx.Response(200, json={})
+
+    _fake_arr(handler).fail_and_research(1, 2, "D", [3])
+    assert calls[0][2]["eventType"] == "1"
+    assert [c[:2] for c in calls[1:]] == [("POST", "/api/v3/history/failed/7"),
+                                          ("DELETE", "/api/v3/episodefile/2"), ("POST", "/api/v3/command")]
+
+
+def test_no_delete_without_blocklist():
+    calls = []
+
+    def handler(req):
+        calls.append(req.method)
+        return httpx.Response(200, json={"records": []})
+
+    with pytest.raises(arr_mod.CannotBlocklist):
+        _fake_arr(handler).fail_and_research(1, 2, "D", [3])
+    assert "DELETE" not in calls
+
+
+def test_rescan_error_keeps_done():
+    def handler(req):
+        return httpx.Response(500)
+
+    res = worker.Result("done", "ok")
+    worker._tell_arr(_fake_arr(handler), {"id": 1, "source": "sonarr"}, {"item_id": 1}, res,
+                     worker.Settings(), lambda *a, **k: None)
+    assert res.status == "done" and "rescan failed" in res.detail
+
+
+# ---------- queue ----------
+
+def test_crash_loop_is_capped(tmp_path):
+    q = Queue(tmp_path)
+    q.add("/a.mkv", "manual", {})
+    for _ in range(3):
+        assert q.next() is not None
+        q = Queue(tmp_path, recover=True)  # container died mid-job
+    assert q.next() is None
+    assert q.recent()[0]["status"] == "failed"
+
+
+# ---------- real ffmpeg: remux and subtitles ----------
+
+ENGLISH_TEXT = ("Well, I suppose we should be going now. The train leaves at half past nine and "
+                "I would rather not miss it again like we did last week. ")
+
+
+def _srt(path: Path, text: str, n=40):
+    path.write_text("".join(f"{i+1}\n00:00:{i:02d},000 --> 00:00:{i:02d},900\n{text}\n\n" for i in range(n)))
+
+
+def _ff(*args):
+    subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True)
+
+
+@needs_ffmpeg
+def test_mp4_mov_text_remuxes_to_mkv(tmp_path):
+    eng = tmp_path / "e.srt"
+    _srt(eng, ENGLISH_TEXT)
+    src = tmp_path / "a.mp4"
+    _ff("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=40", "-f", "lavfi",
+        "-i", "sine=duration=40", "-f", "lavfi", "-i", "sine=duration=40:frequency=300", "-i", str(eng),
+        "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:v", "libx264", "-c:a", "aac",
+        "-c:s", "mov_text", "-metadata:s:s:0", "language=eng", str(src))
+    i = probe(str(src))
+    subs = i.of("subtitle")
+    assert subs[0].codec == "mov_text"
+    plan = Plan(keep_audio=[i.of("audio")[0].index], keep_subs=[subs[0].index])
+    out = encode.run(i, plan, {})
+    assert out.name == ".a.d3tmp"
+    new = probe(str(out))
+    assert new.of("subtitle")[0].codec == "subrip" and len(new.of("audio")) == 1
+    assert _read_check(out) == ""
+    assert new.already_processed
+
+
+@needs_ffmpeg
+def test_short_tagged_english_subs_kept_and_fonts_copied(tmp_path):
+    eng, fr, forced = tmp_path / "e.srt", tmp_path / "f.srt", tmp_path / "x.srt"
+    _srt(eng, ENGLISH_TEXT)
+    _srt(fr, "Eh bien, je suppose que nous devrions partir maintenant. Le train part à neuf heures "
+             "et demie et je préfère ne pas le rater encore une fois comme la semaine dernière. ")
+    forced.write_text("1\n00:00:05,000 --> 00:00:06,000\nWhere is it?\n")
+    font = tmp_path / "f.ttf"
+    font.write_bytes(b"\0" * 64)
+    src = tmp_path / "b.mkv"
+    _ff("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=40", "-f", "lavfi", "-i", "sine=duration=40",
+        "-i", str(eng), "-i", str(fr), "-i", str(forced),
+        "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-map", "4", "-c:v", "libx264", "-c:a", "aac",
+        "-c:s", "srt", "-metadata:s:s:0", "language=fre", "-metadata:s:s:1", "language=eng",
+        "-metadata:s:s:2", "language=eng",
+        "-attach", str(font), "-metadata:s:t", "mimetype=font/ttf", str(src))
+    i = probe(str(src))
+    langs = detect_subtitles(i)
+    s = i.of("subtitle")
+    # first track is English text mislabelled "fre"; second is French labelled "eng"; third is forced
+    assert [langs[x.index] for x in s] == [ENGLISH, NOT_ENGLISH, ENGLISH]
+    plan = make_plan(i, {i.of("audio")[0].index: ENGLISH}, langs)
+    plan.reencode = False
+    out = encode.run(i, plan, {})
+    new = probe(str(out))
+    assert len(new.of("attachment")) == 1 and len(new.of("subtitle")) == 2
+    assert _read_check(out) == ""
+
+
+def test_too_little_saving_falls_back_to_remux(tmp_path, monkeypatch):
+    from d3converter.verify import TooLittleSaving
+    runs = []
+
+    def fake_run(i, plan, cfg, on_progress=None):
+        runs.append(plan.reencode)
+        out = tmp_path / ".a.d3tmp"
+        out.write_bytes(b"y")
+        return out
+
+    def fake_verify(src, out, plan, cfg):
+        if plan.reencode:
+            raise TooLittleSaving("re-encode only 4% smaller")
+        return info(size=900)
+
+    monkeypatch.setattr(worker.encode, "run", fake_run)
+    monkeypatch.setattr(worker, "verify", fake_verify)
+    plan = Plan(keep_audio=[1], reencode=True, drops_tracks=True)
+    new, out, note = worker._encode_and_verify(info(), plan, worker.Settings(), lambda *a, **k: None)
+    assert runs == [True, False] and new.size == 900 and "copied instead" in note
+
+    plan = Plan(keep_audio=[1], reencode=True, drops_tracks=False)
+    new, status, note = worker._encode_and_verify(info(), plan, worker.Settings(), lambda *a, **k: None)
+    assert new is None and status == "skipped" and note.startswith("kept original")

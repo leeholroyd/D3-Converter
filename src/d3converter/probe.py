@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import dataclass, field
 
@@ -29,9 +30,13 @@ class MediaInfo:
     size: int
     streams: list[Stream]
     tags: dict
+    mtime: float = 0.0
 
     def of(self, kind: str) -> list[Stream]:
         return [s for s in self.streams if s.kind == kind]
+
+    def stream(self, index: int) -> Stream:
+        return next(s for s in self.streams if s.index == index)
 
     @property
     def video(self) -> Stream | None:
@@ -70,10 +75,15 @@ def probe(path: str) -> MediaInfo:
         for s in data.get("streams", [])
     ]
     fmt = data.get("format", {})
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        mtime = 0.0
     return MediaInfo(
         path=path,
         duration=float(fmt.get("duration", 0) or 0),
         size=int(fmt.get("size", 0) or 0),
         streams=streams,
         tags=fmt.get("tags", {}) or {},
+        mtime=mtime,
     )
