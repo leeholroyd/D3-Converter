@@ -1,20 +1,28 @@
+# Pulls the prebuilt image from GitHub. Works with plain `docker compose` (values from .env)
+# and with Komodo (values from the Stack's Environment box).
+# To build locally instead: docker compose -f docker-compose.yml -f compose.build.yml up -d --build
 services:
   d3converter:
-    build: .
+    image: ghcr.io/leeholroyd/d3-converter:${D3_TAG:-latest}
     container_name: d3converter
     restart: unless-stopped
-    env_file: .env
     environment:
-      - TZ=${TZ:-Europe/London}
-    user: "${PUID:-1000}:${PGID:-1000}"
-    group_add:
-      - "${RENDER_GID:-104}"
+      TZ: ${TZ:-Europe/London}
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      RENDER_GID: ${RENDER_GID:-}
+      DRY_RUN: ${DRY_RUN:-true}
+      SONARR_URL: ${SONARR_URL:-}
+      SONARR_API_KEY: ${SONARR_API_KEY:-}
+      RADARR_URL: ${RADARR_URL:-}
+      RADARR_API_KEY: ${RADARR_API_KEY:-}
+      WEBHOOK_TOKEN: ${WEBHOOK_TOKEN:-}
     devices:
       - /dev/dri:/dev/dri
     ports:
-      - "8585:8585"
+      - "${D3_PORT:-8585}:8585"
     volumes:
-      - ./config:/config
-      - ./data:/data              # SQLite queue + Whisper model cache
-      - /mnt/user/TVShows:/mnt/user/TVShows
-      - /mnt/user/Movies:/mnt/user/Movies
+      - ${CONFIG_DIR:-./config}:/config          # optional config.yml
+      - ${DATA_DIR:-./data}:/data                # job history + Whisper model cache
+      - ${TV_DIR:-/mnt/user/TVShows}:/mnt/user/TVShows
+      - ${MOVIES_DIR:-/mnt/user/Movies}:/mnt/user/Movies

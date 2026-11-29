@@ -20,5 +20,10 @@ COPY pyproject.toml ./
 COPY src ./src
 RUN pip install --no-cache-dir .
 
+COPY docker/entrypoint.sh /entrypoint.sh
+
 EXPOSE 8585
+HEALTHCHECK --interval=60s --timeout=5s --start-period=30s \
+  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8585/health')" || exit 1
+ENTRYPOINT ["/entrypoint.sh"]
 CMD ["d3converter", "serve"]
