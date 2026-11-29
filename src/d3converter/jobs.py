@@ -1,4 +1,4 @@
-"""SQLite job queue."""
+"""SQLite job queue and history. Safe to open from several processes."""
 from __future__ import annotations
 
 import json
@@ -19,43 +19,82 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active ON jobs(path) WHERE status IN ('queued','running');
 """
+# Columns added after the first release; added to existing databases on startup.
+EXTRA_COLUMNS = {
+    "size_before": "INTEGER",
+    "size_after": "INTEGER",
+    "dry_run": "INTEGER DEFAULT 0",
+    "stage": "TEXT DEFAULT ''",      # live: probing / audio / subtitles / encoding / verifying
+    "progress": "REAL",              # live: encode percent
+    "eta": "TEXT DEFAULT ''",
+    "started": "TEXT",
+}
 
 
 class Queue:
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, recover: bool = False):
         data_dir.mkdir(parents=True, exist_ok=True)
-        self.db = sqlite3.connect(data_dir / "jobs.db", check_same_thread=False)
+        self.db = sqlite3.connect(data_dir / "jobs.db", check_same_thread=False, timeout=30)
         self.db.row_factory = sqlite3.Row
         self.lock = threading.Lock()
         with self.lock:
+            self.db.execute("PRAGMA journal_mode=WAL")
             self.db.executescript(SCHEMA)
-            self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+            have = {r["name"] for r in self.db.execute("PRAGMA table_info(jobs)")}
+            for col, typ in EXTRA_COLUMNS.items():
+                if col not in have:
+                    self.db.execute(f"ALTER TABLE jobs ADD COLUMN {col} {typ}")
+            if recover:  # only the long-running server owns 'running' jobs
+                self.db.execute("UPDATE jobs SET status='queued', stage='' WHERE status='running'")
+            self.db.commit()
+
+    def _exec(self, sql: str, args: tuple = ()) -> None:
+        with self.lock:
+            self.db.execute(sql, args)
             self.db.commit()
 
     def add(self, path: str, source: str, payload: dict) -> bool:
-        with self.lock:
-            try:
-                self.db.execute("INSERT INTO jobs(path, source, payload) VALUES (?,?,?)",
-                                (path, source, json.dumps(payload)))
-                self.db.commit()
-                return True
-            except sqlite3.IntegrityError:
-                return False
+        try:
+            self._exec("INSERT INTO jobs(path, source, payload) VALUES (?,?,?)", (path, source, json.dumps(payload)))
+            return True
+        except sqlite3.IntegrityError:
+            return False
 
     def next(self) -> sqlite3.Row | None:
         with self.lock:
             row = self.db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
             if row:
-                self.db.execute("UPDATE jobs SET status='running', updated=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
+                self.db.execute("UPDATE jobs SET status='running', stage='starting', progress=NULL, eta='', "
+                                "started=CURRENT_TIMESTAMP, updated=CURRENT_TIMESTAMP WHERE id=?", (row["id"],))
                 self.db.commit()
             return row
 
-    def finish(self, job_id: int, status: str, detail: str = "") -> None:
-        with self.lock:
-            self.db.execute("UPDATE jobs SET status=?, detail=?, updated=CURRENT_TIMESTAMP WHERE id=?",
-                            (status, detail, job_id))
-            self.db.commit()
+    def set_stage(self, job_id: int, stage: str, progress: float | None = None, eta: str = "") -> None:
+        self._exec("UPDATE jobs SET stage=?, progress=?, eta=?, updated=CURRENT_TIMESTAMP WHERE id=?",
+                   (stage, progress, eta, job_id))
 
-    def recent(self, limit: int = 100) -> list[dict]:
+    def finish(self, job_id: int, status: str, detail: str = "", size_before: int | None = None,
+               size_after: int | None = None, dry_run: bool = False) -> None:
+        self._exec("UPDATE jobs SET status=?, detail=?, size_before=?, size_after=?, dry_run=?, stage='', "
+                   "progress=NULL, eta='', updated=CURRENT_TIMESTAMP WHERE id=?",
+                   (status, detail, size_before, size_after, int(dry_run), job_id))
+
+    def recent(self, limit: int = 200, status: str | None = None) -> list[dict]:
+        sql, args = "SELECT * FROM jobs", ()
+        if status:
+            sql, args = sql + " WHERE status=?", (status,)
         with self.lock:
-            return [dict(r) for r in self.db.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,))]
+            return [dict(r) for r in self.db.execute(sql + " ORDER BY id DESC LIMIT ?", (*args, limit))]
+
+    def stats(self) -> dict:
+        with self.lock:
+            counts = {r["status"]: r["n"] for r in
+                      self.db.execute("SELECT status, COUNT(*) n FROM jobs GROUP BY status")}
+            saved = self.db.execute(
+                "SELECT COALESCE(SUM(size_before - size_after),0) s, COALESCE(SUM(size_before),0) b "
+                "FROM jobs WHERE status='done' AND dry_run=0 AND size_after IS NOT NULL").fetchone()
+            would = self.db.execute(
+                "SELECT COALESCE(SUM(size_before - size_after),0) s FROM jobs "
+                "WHERE status='done' AND dry_run=1 AND size_after IS NOT NULL").fetchone()
+        return {"counts": counts, "saved_bytes": saved["s"], "processed_bytes": saved["b"],
+                "dry_run_saved_bytes": would["s"]}

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>D3 Converter</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--text:#1b1f24;--muted:#667085;--line:#e4e7ec;--accent:#2563eb;
+  --ok:#15803d;--okbg:#dcfce7;--bad:#b42318;--badbg:#fee4e2;--warn:#b54708;--warnbg:#fef0c7;--info:#1d4ed8;--infobg:#dbeafe;--grey:#475467;--greybg:#f2f4f7}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#181b21;--text:#e6e8eb;--muted:#98a2b3;--line:#2a2f37;--accent:#60a5fa;
+  --ok:#4ade80;--okbg:#14301f;--bad:#f97066;--badbg:#3a1714;--warn:#fdb022;--warnbg:#3a2a0c;--info:#93c5fd;--infobg:#172554;--grey:#cbd5e1;--greybg:#252a32}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+main{max-width:1200px;margin:0 auto;padding:20px 16px 40px}
+header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+h1{font-size:20px;margin:0}
+h2{font-size:14px;margin:0 0 10px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
+.tile,.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+.tile .n{font-size:24px;font-weight:700;font-variant-numeric:tabular-nums}
+.tile .l{color:var(--muted);font-size:12px}
+.card{margin-bottom:18px}
+.bar{height:8px;background:var(--greybg);border-radius:99px;overflow:hidden;margin:8px 0 4px}
+.bar>div{height:100%;background:var(--accent);transition:width .5s}
+.muted{color:var(--muted)}
+form{display:flex;gap:8px;flex-wrap:wrap}
+input{flex:1;min-width:220px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit}
+button{padding:8px 14px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:pointer}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}
+.chip{padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--card);color:var(--text);font-weight:500}
+.chip.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.tablewrap{overflow-x:auto}
+table{width:100%;min-width:820px;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:12px}
+td.file{min-width:180px;max-width:340px;word-break:break-word}
+td.detail{max-width:360px;color:var(--muted);word-break:break-word}
+.num{text-align:right;white-space:nowrap}
+.s-done{background:var(--okbg);color:var(--ok)}.s-failed{background:var(--badbg);color:var(--bad)}
+.s-no_english{background:var(--warnbg);color:var(--warn)}.s-running{background:var(--infobg);color:var(--info)}
+.s-queued,.s-skipped{background:var(--greybg);color:var(--grey)}
+#msg{margin-top:6px;font-size:13px}
+</style>
+</head>
+<body>
+<main>
+  <header><h1>D3 Converter</h1><span id="mode"></span><span class="muted" id="updated"></span></header>
+
+  <section class="tiles" id="tiles"></section>
+
+  <section class="card" id="now"><h2>Now processing</h2><div id="running" class="muted">Idle</div></section>
+
+  <section class="card">
+    <h2>Queue a file</h2>
+    <form id="qform"><input id="qpath" placeholder="/mnt/user/Movies/Film (2024)/Film (2024).mkv"><button>Queue</button></form>
+    <div id="msg" class="muted"></div>
+  </section>
+
+  <section class="card">
+    <h2>History</h2>
+    <div class="chips" id="chips"></div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>When</th><th>File</th><th>Status</th><th class="num">Before</th><th class="num">After</th><th class="num">Saved</th><th>Detail</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </section>
+</main>
+<script>
+const LABEL={done:"Converted",no_english:"Rejected",failed:"Failed",skipped:"Skipped",queued:"Queued",running:"Running"};
+const FILTERS=[["","All"],["done","Converted"],["no_english","Rejected (no English)"],["failed","Failed"],["skipped","Skipped"],["queued","Queued"]];
+let filter="";
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const gb=b=>b==null?"":(b/1e9).toFixed(2)+" GB";
+const name=p=>p.split("/").pop();
+const when=t=>t?new Date(t.replace(" ","T")+"Z").toLocaleString([], {dateStyle:"short",timeStyle:"short"}):"";
+const pill=s=>`<span class="pill s-${s}">${LABEL[s]||s}</span>`;
+
+function chips(){ $("chips").innerHTML=FILTERS.map(([k,l])=>`<button class="chip ${k===filter?"on":""}" data-k="${k}">${l}</button>`).join("");
+  document.querySelectorAll(".chip").forEach(b=>b.onclick=()=>{filter=b.dataset.k;chips();refresh();}); }
+
+async function refresh(){
+  try{
+    const [st, jobs, running] = await Promise.all([
+      fetch("api/stats").then(r=>r.json()),
+      fetch("api/jobs?limit=300"+(filter?"&status="+filter:"")).then(r=>r.json()),
+      fetch("api/jobs?status=running").then(r=>r.json())]);
+    const c=st.counts||{};
+    $("mode").innerHTML=st.dry_run?'<span class="pill s-no_english">DRY RUN: nothing is replaced</span>':'<span class="pill s-done">Live</span>';
+    const saved=st.dry_run?st.dry_run_saved_bytes:st.saved_bytes;
+    $("tiles").innerHTML=[
+      [gb(saved)||"0 GB", st.dry_run?"Would have saved":"Space saved"],
+      [c.done||0,"Converted"],[c.no_english||0,"Rejected (no English)"],[c.failed||0,"Failed"],
+      [c.skipped||0,"Skipped"],[(c.queued||0)+(c.running||0),"Queued / running"]
+    ].map(([n,l])=>`<div class="tile"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`).join("");
+    $("running").innerHTML=running.length?running.map(j=>`
+      <div><strong>${esc(name(j.path))}</strong> <span class="muted">· ${esc(j.stage||"starting")}</span></div>
+      ${j.progress!=null?`<div class="bar"><div style="width:${j.progress}%"></div></div>
+      <div class="muted">${j.progress.toFixed(1)}%${j.eta?" · ETA "+esc(j.eta):""}</div>`:""}`).join("<hr>"):"Idle";
+    $("rows").innerHTML=jobs.map(j=>{
+      const sv=j.size_before&&j.size_after?j.size_before-j.size_after:null;
+      return `<tr><td>${when(j.updated)}</td><td class="file" title="${esc(j.path)}">${esc(name(j.path))}</td>
+        <td>${pill(j.status)}</td><td class="num">${gb(j.size_before)}</td><td class="num">${gb(j.size_after)}</td>
+        <td class="num">${sv!=null?gb(sv)+` (${Math.round(100*sv/j.size_before)}%)`:""}</td>
+        <td class="detail">${esc(j.detail)}</td></tr>`}).join("")||'<tr><td colspan="7" class="muted">Nothing yet</td></tr>';
+    $("updated").textContent="updated "+new Date().toLocaleTimeString();
+  }catch(e){ $("updated").textContent="can't reach server"; }
+}
+
+$("qform").onsubmit=async e=>{
+  e.preventDefault();
+  const r=await fetch("api/queue",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:$("qpath").value})});
+  const d=await r.json().catch(()=>({}));
+  $("msg").textContent=r.ok?(d.queued?"Queued.":"Already in the queue."):(d.detail||"Could not queue that file.");
+  if(r.ok) $("qpath").value="";
+  refresh();
+};
+chips(); refresh(); setInterval(refresh,5000);
+</script>
+</body>
+</html>

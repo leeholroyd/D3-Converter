@@ -32,5 +32,12 @@ Then in Sonarr and Radarr: Settings → Connect → + → Webhook
 - Triggers: On Import, On Upgrade
 - Method: POST
 
+## Web UI
+
+Open `http://<lxc-ip>:8585/` for a dashboard: space saved, converted / rejected / failed
+counts, the file being processed with live progress and ETA, a box to queue a file by
+path, and a filterable history. From the shell, `d3converter queue <file>...` adds files
+the same way (`d3converter process <file>` still runs one file directly, without the UI).
+
 Start with `DRY_RUN=true` in `.env`. The processor then does everything except
 replacing or deleting files, and logs what it would have done.

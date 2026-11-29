@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse
 
 from .config import Settings
 from .jobs import Queue
+
+
+VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv"}
 
 
 def create_app(q: Queue, s: Settings) -> FastAPI:
@@ -47,9 +52,27 @@ def create_app(q: Queue, s: Settings) -> FastAPI:
         })
         return {"queued": added}
 
+    @app.get("/", response_class=HTMLResponse)
+    def ui():
+        return (Path(__file__).parent / "static" / "index.html").read_text()
+
     @app.get("/jobs")
-    def jobs():
-        return q.recent()
+    @app.get("/api/jobs")
+    def jobs(status: str | None = None, limit: int = 200):
+        return q.recent(min(limit, 1000), status)
+
+    @app.get("/api/stats")
+    def stats():
+        return {**q.stats(), "dry_run": s.dry_run}
+
+    @app.post("/api/queue")
+    async def queue_file(request: Request):
+        check_token(request)
+        path = (await request.json()).get("path", "").strip()
+        p = Path(path)
+        if not p.is_absolute() or not p.is_file() or p.suffix.lower() not in VIDEO_EXTS:
+            raise HTTPException(400, "not a video file this container can see")
+        return {"queued": q.add(str(p), "manual", {})}
 
     @app.get("/health")
     def health():
