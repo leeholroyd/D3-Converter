@@ -1,0 +1,5 @@
+# Override to build the image from this checkout instead of pulling it.
+services:
+  d3converter:
+    build: .
+    image: d3-converter:local

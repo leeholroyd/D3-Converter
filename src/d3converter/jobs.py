@@ -26,7 +26,7 @@ EXTRA_COLUMNS = {
     "dry_run": "INTEGER DEFAULT 0",
     "stage": "TEXT DEFAULT ''",      # live: probing / audio / subtitles / encoding / verifying
     "progress": "REAL",              # live: encode percent
-    "eta": "TEXT DEFAULT ''",
+    "eta": "TEXT DEFAULT ''",        # live: short note for the current step (ETA, "track 2 of 5")
     "started": "TEXT",
 }
 

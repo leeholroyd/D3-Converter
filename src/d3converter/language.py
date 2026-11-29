@@ -36,11 +36,15 @@ def _clip(path: str, audio_pos: int, start: float, seconds: int):
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
-def detect_audio(info: MediaInfo, model: str, threshold: float, seconds: int, points: list[float]) -> dict[int, str]:
+def detect_audio(info: MediaInfo, model: str, threshold: float, seconds: int, points: list[float],
+                 on_track=None) -> dict[int, str]:
     """Return {stream_index: ENGLISH|NOT_ENGLISH|UNKNOWN} for each audio stream."""
     whisper = _whisper(model)
     results: dict[int, str] = {}
-    for pos, stream in enumerate(info.of("audio")):
+    streams = info.of("audio")
+    for pos, stream in enumerate(streams):
+        if on_track:
+            on_track(pos, len(streams))
         probs: list[float] = []
         for p in points:
             audio = _clip(info.path, pos, info.duration * p, seconds)

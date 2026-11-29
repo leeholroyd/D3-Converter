@@ -18,14 +18,22 @@ If a file has no real English audio, it is deleted, the release is marked failed
 
 - Plan and design: [docs/PLAN.md](docs/PLAN.md)
 - Proxmox LXC + iGPU setup: [docs/LXC_SETUP.md](docs/LXC_SETUP.md)
+- Deploying with Komodo: [docs/KOMODO.md](docs/KOMODO.md)
 
 ## Quick start
 
+The image is built by GitHub Actions and published to `ghcr.io/leeholroyd/d3-converter`.
+
 ```bash
 cp .env.example .env              # add Sonarr/Radarr URLs and API keys
-cp config/config.example.yml config/config.yml
-docker compose up -d --build
+docker compose pull && docker compose up -d
 ```
+
+`config/config.yml` is optional (copy `config/config.example.yml` to tune quality or map
+paths). To build from source instead of pulling:
+`docker compose -f docker-compose.yml -f compose.build.yml up -d --build`.
+
+Deploying with Komodo: see [docs/KOMODO.md](docs/KOMODO.md).
 
 Then in Sonarr and Radarr: Settings → Connect → + → Webhook
 - URL: `http://<lxc-ip>:8585/webhook/sonarr` (or `/webhook/radarr`)
@@ -35,7 +43,7 @@ Then in Sonarr and Radarr: Settings → Connect → + → Webhook
 ## Web UI
 
 Open `http://<lxc-ip>:8585/` for a dashboard: space saved, converted / rejected / failed
-counts, the file being processed with live progress and ETA, a box to queue a file by
+counts, the file being processed with its step (e.g. "Step 4/6 · Encoding"), progress and ETA, a box to queue a file by
 path, and a filterable history. From the shell, `d3converter queue <file>...` adds files
 the same way (`d3converter process <file>` still runs one file directly, without the UI).
 

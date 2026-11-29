@@ -41,7 +41,7 @@ Restart the LXC.
 
 ```bash
 ls -l /dev/dri           # renderD128 should be there
-getent group render      # note the GID for docker-compose.yml (RENDER_GID in .env)
+getent group render      # optional: the container finds the GPU groups itself
 ```
 
 ## 4. Check inside the D3 Converter container

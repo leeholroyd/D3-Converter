@@ -41,6 +41,10 @@ td.detail{max-width:360px;color:var(--muted);word-break:break-word}
 .s-no_english{background:var(--warnbg);color:var(--warn)}.s-running{background:var(--infobg);color:var(--info)}
 .s-queued,.s-skipped{background:var(--greybg);color:var(--grey)}
 #msg{margin-top:6px;font-size:13px}
+.steps{display:flex;gap:4px;margin:10px 0 2px}
+.steps span{flex:1;height:4px;border-radius:99px;background:var(--greybg)}
+.steps span.done{background:var(--ok)}.steps span.cur{background:var(--accent)}
+.steplabel{font-weight:600}
 </style>
 </head>
 <body>
@@ -67,6 +71,18 @@ td.detail{max-width:360px;color:var(--muted);word-break:break-word}
   </section>
 </main>
 <script>
+const STEPS=[["probe","Reading file info"],["audio","Checking audio language"],["subtitles","Checking subtitle language"],
+  ["encode","Encoding to HEVC"],["verify","Verifying new file"],["replace","Replacing original"]];
+const stepOf=k=>{ if(k==="remux") return [4,"Removing extra tracks (no re-encode)"];
+  const i=STEPS.findIndex(s=>s[0]===k); return i<0?[0,"Starting"]:[i+1,STEPS[i][1]]; };
+function runningHtml(j){
+  const [n,label]=stepOf(j.stage);
+  const segs=STEPS.map((_,i)=>`<span class="${i+1<n?"done":i+1===n?"cur":""}"></span>`).join("");
+  return `<div><strong>${esc(name(j.path))}</strong></div>
+    <div class="steps">${segs}</div>
+    <div><span class="steplabel">Step ${n||"–"}/6 · ${esc(label)}</span>${j.eta?` <span class="muted">· ${esc(j.eta)}</span>`:""}</div>
+    ${j.progress!=null?`<div class="bar"><div style="width:${j.progress}%"></div></div><div class="muted">${j.progress.toFixed(1)}%</div>`:""}`;
+}
 const LABEL={done:"Converted",no_english:"Rejected",failed:"Failed",skipped:"Skipped",queued:"Queued",running:"Running"};
 const FILTERS=[["","All"],["done","Converted"],["no_english","Rejected (no English)"],["failed","Failed"],["skipped","Skipped"],["queued","Queued"]];
 let filter="";
@@ -94,10 +110,7 @@ async function refresh(){
       [c.done||0,"Converted"],[c.no_english||0,"Rejected (no English)"],[c.failed||0,"Failed"],
       [c.skipped||0,"Skipped"],[(c.queued||0)+(c.running||0),"Queued / running"]
     ].map(([n,l])=>`<div class="tile"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`).join("");
-    $("running").innerHTML=running.length?running.map(j=>`
-      <div><strong>${esc(name(j.path))}</strong> <span class="muted">· ${esc(j.stage||"starting")}</span></div>
-      ${j.progress!=null?`<div class="bar"><div style="width:${j.progress}%"></div></div>
-      <div class="muted">${j.progress.toFixed(1)}%${j.eta?" · ETA "+esc(j.eta):""}</div>`:""}`).join("<hr>"):"Idle";
+    $("running").innerHTML=running.length?running.map(runningHtml).join("<hr>"):"Idle";
     $("rows").innerHTML=jobs.map(j=>{
       const sv=j.size_before&&j.size_after?j.size_before-j.size_after:null;
       return `<tr><td>${when(j.updated)}</td><td class="file" title="${esc(j.path)}">${esc(name(j.path))}</td>
