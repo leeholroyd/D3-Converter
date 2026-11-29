@@ -258,3 +258,86 @@ def test_too_little_saving_falls_back_to_remux(tmp_path, monkeypatch):
     plan = Plan(keep_audio=[1], reencode=True, drops_tracks=False)
     new, status, note = worker._encode_and_verify(info(), plan, worker.Settings(), lambda *a, **k: None)
     assert new is None and status == "skipped" and note.startswith("kept original")
+
+
+# ---------- queue controls ----------
+
+def _paths(q):
+    return [j["path"] for j in q.queued()]
+
+
+def test_move_and_remove_only_touch_queued(tmp_path):
+    q = Queue(tmp_path)
+    for p in "abcd":
+        q.add(f"/{p}.mkv", "manual", {})
+    running = q.next()                       # /a.mkv starts
+    ids = {j["path"]: j["id"] for j in q.queued()}
+    assert _paths(q) == ["/b.mkv", "/c.mkv", "/d.mkv"]
+    assert q.move(ids["/d.mkv"], "up") and _paths(q) == ["/b.mkv", "/d.mkv", "/c.mkv"]
+    assert q.move(ids["/c.mkv"], "top") and _paths(q) == ["/c.mkv", "/b.mkv", "/d.mkv"]
+    assert q.move(ids["/c.mkv"], "down") and _paths(q) == ["/b.mkv", "/c.mkv", "/d.mkv"]
+    assert q.move(ids["/b.mkv"], "bottom") and _paths(q) == ["/c.mkv", "/d.mkv", "/b.mkv"]
+    q.add("/e.mkv", "manual", {})            # new jobs still go to the back
+    assert _paths(q)[-1] == "/e.mkv"
+    assert q.next()["path"] == "/c.mkv"      # worker follows the new order
+    assert not q.move(running["id"], "up") and not q.remove(running["id"])
+    assert q.remove(ids["/d.mkv"]) and "/d.mkv" not in _paths(q)
+
+
+def test_old_rows_without_pos_keep_id_order(tmp_path):
+    q = Queue(tmp_path)
+    q.add("/a.mkv", "manual", {})
+    q.add("/b.mkv", "manual", {})
+    q.db.execute("UPDATE jobs SET pos=NULL")  # as on a database from before this column
+    q.db.commit()
+    assert _paths(q) == ["/a.mkv", "/b.mkv"]
+    q.add("/c.mkv", "manual", {})
+    assert _paths(q) == ["/a.mkv", "/b.mkv", "/c.mkv"]
+
+
+def test_queue_endpoints_need_token(tmp_path):
+    from fastapi.testclient import TestClient
+    from d3converter.api import create_app
+    q = Queue(tmp_path)
+    q.add("/a.mkv", "manual", {})
+    q.add("/b.mkv", "manual", {})
+    s = worker.Settings()
+    s.webhook_token = "t"
+    c = TestClient(create_app(q, s))
+    b = q.queued()[1]["id"]
+    assert c.post(f"/api/queue/{b}/move?to=up").status_code == 401
+    assert c.delete(f"/api/queue/{b}").status_code == 401
+    assert c.post(f"/api/queue/{b}/move?to=up&token=t").status_code == 200
+    assert [j["path"] for j in c.get("/api/queue").json()] == ["/b.mkv", "/a.mkv"]
+    assert c.post(f"/api/queue/{b}/move?to=sideways&token=t").status_code == 400
+    assert c.delete(f"/api/queue/{b}?token=t").status_code == 200
+    assert c.delete(f"/api/queue/{b}?token=t").status_code == 409
+
+
+def test_findings_record_tracks_kept_and_removed(tmp_path, monkeypatch):
+    i = info(st(0, "video", "h264", width=1920, height=1080, pix_fmt="yuv420p"),
+             st(1, "audio", "ac3", "eng", channels=6), st(2, "audio", "aac", "eng"),
+             st(3, "subtitle", "subrip", "eng"), st(4, "subtitle", "subrip", "spa"))
+    monkeypatch.setattr(worker, "probe", lambda p: i)
+
+    def fake_audio(info_, *a, on_track=None, on_result=None):
+        on_result(1, ENGLISH, "en")
+        on_result(2, NOT_ENGLISH, "es")      # tagged eng but really Spanish
+        return {1: ENGLISH, 2: NOT_ENGLISH}
+
+    def fake_subs(info_, keep, heard):
+        heard.update({3: "English", 4: "Spanish"})
+        return {3: ENGLISH, 4: NOT_ENGLISH}
+
+    monkeypatch.setattr(worker.language, "detect_audio", fake_audio)
+    monkeypatch.setattr(worker.language, "detect_subtitles", fake_subs)
+    monkeypatch.setattr(worker, "_encode_and_verify", lambda *a: (None, "failed", "stop here"))
+    q = Queue(tmp_path)
+    q.add("/x/a.mkv", "manual", {})
+    jid = q.next()["id"]
+    worker.process("/x/a.mkv", worker.Settings(), found=lambda k, v: q.set_found(jid, k, v))
+    f = q.recent()[0]["findings"]
+    assert f["probe"]["codec"] == "H.264" and f["probe"]["audio"] == 2
+    assert [(t["heard"], t["keep"]) for t in f["audio"]] == [("en", True), ("es", False)]
+    assert [(t["heard"], t["keep"]) for t in f["subtitles"]] == [("English", True), ("Spanish", False)]
+    assert f["audio"][0]["channels"] == 6

@@ -66,12 +66,32 @@ inside the container. If Sonarr/Radarr see different paths, add `path_mappings` 
 
 ## Web UI
 
-Open `http://<lxc-ip>:8585/` for a dashboard: space saved; counts of Converted, Skipped,
-Needs review, Rejected (no English audio) and Failed; the file being processed with its step
-(e.g. "Step 4/6 · Encoding"), progress and ETA; a box to queue a file by path; and a filterable
-history saying what was done to each file.
+Open `http://<lxc-ip>:8585/` for a dashboard:
+
+- Space saved, and counts of Converted, Skipped, Needs review, Rejected (no English audio) and
+  Failed.
+- **Now processing**: the file, a six-step bar (e.g. "Step 4/6 · Encoding"), progress and ETA.
+  Under each step is what it found: video codec, resolution and size; how many audio and subtitle
+  tracks were kept and removed; how it is being encoded; and the size after verifying. Below the
+  bar every audio and subtitle track is listed with the language it was detected as: **green** is
+  English and kept, **red** (struck through) is another language and will be removed, amber is
+  unsure, and a dashed grey chip is still being checked. Each chip also shows the codec, channels
+  and the language the file *claimed* (e.g. "tagged eng"), so mislabelled tracks stand out.
+- **Up next**: the queued files in the order they will run. Each has buttons to move it to the
+  top (⤒), up (↑), down (↓), or remove it (✕, click twice to confirm). Only queued files can be
+  moved or removed; the file being processed can't be.
+- A box to queue a file by path.
+- A filterable history saying what was done to each file, with a **Tracks** link that shows the
+  same track chips for finished jobs.
+
+If `WEBHOOK_TOKEN` is set, the buttons that change the queue need it too: open the page as
+`http://<lxc-ip>:8585/?token=<value>` (bookmark that). Without it, those buttons say the token is
+missing; viewing still works.
 
 From the shell, `docker exec d3converter d3converter queue <file>...` adds files the same way.
+The queue can also be managed over HTTP (add `?token=<value>` / `&token=<value>` if a token is set):
+`GET /api/queue` lists it in order, `POST /api/queue/<id>/move?to=up|down|top|bottom` reorders,
+and `DELETE /api/queue/<id>` removes a queued job.
 `d3converter process <file>` runs one file directly in the shell, without the UI or the
 Sonarr/Radarr calls.
 
