@@ -33,7 +33,7 @@ def process(path: str, s: Settings) -> tuple[str, str]:
     audio_langs = language.detect_audio(info, a.get("whisper_model", "small"), a.get("english_threshold", 0.6),
                                         a.get("sample_seconds", 30), a.get("sample_points", [0.1, 0.4, 0.7]))
     log.info("detecting subtitle languages")
-    sub_langs = {st.index: language.detect_subtitle(info, st) for st in info.of("subtitle")}
+    sub_langs = language.detect_subtitles(info)
     plan = make_plan(info, audio_langs, sub_langs)
     log.info("plan for %s: %s", path, plan)
 
