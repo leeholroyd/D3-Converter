@@ -1,0 +1,20 @@
+services:
+  d3converter:
+    build: .
+    container_name: d3converter
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - TZ=${TZ:-Europe/London}
+    user: "${PUID:-1000}:${PGID:-1000}"
+    group_add:
+      - "${RENDER_GID:-104}"
+    devices:
+      - /dev/dri:/dev/dri
+    ports:
+      - "8585:8585"
+    volumes:
+      - ./config:/config
+      - ./data:/data              # SQLite queue + Whisper model cache
+      - /mnt/user/TVShows:/mnt/user/TVShows
+      # - /mnt/user/Movies:/mnt/user/Movies   # TBC

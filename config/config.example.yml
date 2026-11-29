@@ -1,0 +1,29 @@
+# Copy to config.yml
+listen_port: 8585
+
+# Map paths as Sonarr/Radarr see them to paths inside this container.
+path_mappings:
+  # - from: /tv
+  #   to: /mnt/user/TVShows
+
+audio:
+  whisper_model: small        # tiny | base | small | medium
+  english_threshold: 0.6      # average probability needed to count as English
+  sample_seconds: 30
+  sample_points: [0.10, 0.40, 0.70]
+
+subtitles:
+  keep_untagged_image_subs: false
+
+video:
+  encoder: hevc_qsv           # falls back to hevc_vaapi
+  preset: slow
+  global_quality: 22          # lower = better quality / bigger file
+  ten_bit: true
+
+verify:
+  duration_tolerance_seconds: 2
+  remux_size_tolerance: 1.01  # remux-only output may be up to 1% larger
+
+no_english_audio:
+  action: fail_and_research   # fail_and_research | skip
