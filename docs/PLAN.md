@@ -70,7 +70,7 @@ Result per track: `english`, `not_english`, or `unknown` (no speech found).
 - Video already HEVC → `-c:v copy`.
 - Audio → `-c:a copy` on kept tracks. Subs → `-c:s copy` on kept tracks.
 - Chapters and global metadata kept. Container: MKV. Output written to a temp file in the
-  same folder (`.d3tmp.mkv`) so the final move is an atomic rename on the same filesystem.
+  same folder (hidden `.<name>.d3tmp`, which Plex and Sonarr/Radarr ignore) so the final move is an atomic rename on the same filesystem.
 - Fallback: if QSV fails to initialise, try `hevc_vaapi`; if that fails, the job fails
   (no slow CPU encoding by default).
 

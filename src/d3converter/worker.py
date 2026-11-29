@@ -10,12 +10,12 @@ from pathlib import Path
 from typing import Callable
 
 from . import encode, language
-from .arr import Arr
+from .arr import Arr, CannotBlocklist
 from .config import Settings
-from .plan import make_plan
+from .plan import DEFAULT_SKIP_CODECS, make_plan
 from .probe import probe
 from .jobs import Queue
-from .verify import VerifyError, verify
+from .verify import TooLittleSaving, VerifyError, verify
 
 log = logging.getLogger(__name__)
 
@@ -61,41 +61,85 @@ def process(path: str, s: Settings, report: Report = _noop) -> Result:
         on_track=lambda i, n: report("audio", 100 * i / n, f"track {i + 1} of {n}"))
     log.info("detecting subtitle languages")
     report("subtitles", None, f"{len(info.of('subtitle'))} tracks to check")
-    sub_langs = language.detect_subtitles(info)
-    plan = make_plan(info, audio_langs, sub_langs)
+    sub_langs = language.detect_subtitles(info, s.get("subtitles", "keep_untagged_image_subs", False))
+    plan = make_plan(info, audio_langs, sub_langs,
+                     tuple(s.get("video", "skip_codecs", None) or DEFAULT_SKIP_CODECS))
     log.info("plan for %s: %s", path, plan)
 
     if plan.no_english_audio:
         return Result("no_english", plan.reason, info.size)
+    if plan.needs_review:
+        return Result("review", plan.reason, info.size)
     if plan.nothing_to_do:
         return Result("skipped", plan.reason, info.size)
 
-    stage = "encode" if plan.reencode else "remux"
-    report(stage, 0.0, "starting")
-    out = encode.run(info, plan, s.raw.get("video", {}),
-                     on_progress=lambda pct, eta: report(stage, pct, f"ETA {eta}"))
-    log.info("verifying output (full decode check, this takes a few minutes)")
-    report("verify", None, "full decode check")
-    try:
-        new = verify(info, out, plan, s.raw.get("verify", {}))
-    except VerifyError as e:
-        out.unlink(missing_ok=True)
-        return Result("failed", f"verify: {e}", info.size)
+    new, out, note = _encode_and_verify(info, plan, s, report)
+    if new is None:
+        return Result(out, note, info.size)  # out holds the status here
 
     saved = 100 * (1 - new.size / info.size) if info.size else 0
-    detail = (f"{summarize(info, plan)}. "
+    detail = (f"{summarize(info, plan)}{note}. "
               f"{info.size/1e9:.2f} GB -> {new.size/1e9:.2f} GB ({saved:.0f}% smaller)")
     if s.dry_run:
         out.unlink(missing_ok=True)
         return Result("done", "DRY RUN: " + detail, info.size, new.size, dry_run=True)
 
     report("replace", None, "swapping in the new file")
-    src = Path(path)
+    try:
+        _replace(info, out)
+    except ReplaceError as e:
+        out.unlink(missing_ok=True)
+        return Result("skipped", f"not replaced: {e}", info.size)
+    return Result("done", detail, info.size, new.size)
+
+
+class ReplaceError(Exception):
+    pass
+
+
+def _replace(info, out: Path) -> None:
+    """Swap the verified output in for the original, unless the original changed meanwhile."""
+    src = Path(info.path)
+    try:
+        st = src.stat()
+    except FileNotFoundError:
+        raise ReplaceError("original was removed while processing")
+    if st.st_size != info.size or (info.mtime and st.st_mtime != info.mtime):
+        raise ReplaceError("original changed while processing (upgraded by Sonarr/Radarr?)")
     final = src.with_suffix(".mkv")
-    os.replace(out, final)
+    if final != src and final.exists():
+        raise ReplaceError(f"{final.name} already exists")
+    os.replace(out, final)  # atomic: same folder, same filesystem
     if final != src:
         src.unlink(missing_ok=True)
-    return Result("done", detail, info.size, new.size)
+
+
+def _encode_and_verify(info, plan, s: Settings, report: Report):
+    """Encode (or remux) and verify.
+
+    Returns (new_info, out_path, note) on success, or (None, status, why) when nothing should be
+    replaced. If a re-encode isn't worth it, falls back to only stripping tracks, keeping the
+    original video untouched.
+    """
+    stage = "encode" if plan.reencode else "remux"
+    report(stage, 0.0, "starting")
+    out = encode.run(info, plan, s.raw.get("video", {}),
+                     on_progress=lambda pct, eta: report(stage, pct, f"ETA {eta}"))
+    log.info("verifying output")
+    report("verify", None, "decode check" if plan.reencode else "read check")
+    try:
+        return verify(info, out, plan, s.raw.get("verify", {})), out, ""
+    except TooLittleSaving as e:
+        out.unlink(missing_ok=True)
+        if not plan.drops_tracks:
+            return None, "skipped", f"kept original: {e}"
+        log.info("%s; remuxing to strip tracks instead", e)
+        plan.reencode = False
+        new, out, note = _encode_and_verify(info, plan, s, report)
+        return (new, out, f" ({e}, so the video was copied instead)") if new else (new, out, note)
+    except VerifyError as e:
+        out.unlink(missing_ok=True)
+        return None, "failed", f"verify: {e}"
 
 
 CODEC_NAMES = {"h264": "H.264", "hevc": "HEVC", "mpeg2video": "MPEG-2", "mpeg4": "MPEG-4", "vc1": "VC-1",
@@ -144,6 +188,27 @@ def _arr(s: Settings, source: str) -> Arr | None:
     return None
 
 
+def _tell_arr(arr: Arr, job, payload: dict, res: Result, s: Settings, report: Report) -> None:
+    """Rescan after a replace, or delete and re-grab. Errors here never undo what was already done."""
+    try:
+        if res.status == "done":
+            report("replace", None, f"asking {job['source'].title()} to rescan")
+            arr.rescan(payload["item_id"])
+        elif res.status == "no_english" and s.get("no_english_audio", "action", "fail_and_research") == "fail_and_research":
+            arr.fail_and_research(payload["item_id"], payload["file_id"],
+                                  payload.get("download_id"), payload.get("episode_ids"))
+            res.detail += "; deleted, blocklisted and re-searched"
+    except CannotBlocklist as e:
+        res.status = "review"
+        res.detail += f"; not deleted because the release couldn't be blocklisted ({e})"
+    except Exception as e:  # noqa: BLE001
+        log.exception("job %s: %s call failed", job["id"], job["source"])
+        what = "rescan" if res.status == "done" else "delete and re-search"
+        res.detail += f"; {job['source'].title()} {what} failed: {str(e)[:300]}"
+        if res.status != "done":
+            res.status = "review"
+
+
 def loop(q: Queue, s: Settings) -> None:
     while True:
         job = q.next()
@@ -154,17 +219,11 @@ def loop(q: Queue, s: Settings) -> None:
         report = lambda stage, progress=None, note="", _id=job["id"]: q.set_stage(_id, stage, progress, note)
         try:
             res = process(job["path"], s, report)
-            arr = _arr(s, job["source"])
-            if arr and not s.dry_run:
-                if res.status == "done":
-                    report("replace", None, f"asking {job['source'].title()} to rescan")
-                    arr.rescan(payload["item_id"])
-                elif res.status == "no_english" and s.get("no_english_audio", "action", "fail_and_research") == "fail_and_research":
-                    arr.fail_and_research(payload["item_id"], payload["file_id"],
-                                          payload.get("download_id"), payload.get("episode_ids"))
-                    res.detail += "; deleted, blocklisted and re-searched"
         except Exception as e:  # noqa: BLE001
             log.exception("job %s failed", job["id"])
             res = Result("failed", str(e)[:1000])
+        arr = _arr(s, job["source"])
+        if arr and not s.dry_run:
+            _tell_arr(arr, job, payload, res, s, report)
         log.info("job %s %s: %s", job["id"], res.status, res.detail)
         q.finish(job["id"], res.status, res.detail, res.size_before, res.size_after, res.dry_run)

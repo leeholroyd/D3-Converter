@@ -50,6 +50,7 @@ getent group render      # optional: the container finds the GPU groups itself
 docker compose exec d3converter vainfo --display drm --device /dev/dri/renderD128
 # look for VAProfileHEVCMain10 : VAEntrypointEncSlice
 docker compose exec d3converter d3converter selftest
+# all four lines should say OK; if the full-GPU line fails, encoding falls back to CPU decode
 ```
 
 ## 5. Media mounts

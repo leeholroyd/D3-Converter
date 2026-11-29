@@ -7,6 +7,12 @@ import httpx
 
 log = logging.getLogger(__name__)
 
+GRABBED = 1  # history eventType "grabbed" in both Sonarr and Radarr (the API wants the number)
+
+
+class CannotBlocklist(Exception):
+    """No grab record to blocklist, so a re-search could fetch the same release again."""
+
 
 class Arr:
     def __init__(self, kind: str, url: str, key: str):
@@ -22,15 +28,25 @@ class Arr:
         else:
             self.command("RescanMovie", movieId=item_id)
 
+    def grab_records(self, download_id: str) -> list[dict]:
+        r = self.client.get("/history", params={"downloadId": download_id, "eventType": GRABBED})
+        r.raise_for_status()
+        return [rec for rec in r.json().get("records", [])
+                if rec.get("downloadId") == download_id and rec.get("eventType") in ("grabbed", GRABBED)]
+
     def fail_and_research(self, item_id: int, file_id: int, download_id: str | None,
                           episode_ids: list[int] | None = None) -> None:
-        """Blocklist the release, delete the file, search again."""
-        if download_id:
-            params = {"downloadId": download_id, "eventType": "grabbed"}
-            hist = self.client.get("/history", params=params).json()
-            for rec in hist.get("records", []):
-                self.client.post(f"/history/failed/{rec['id']}").raise_for_status()
-                log.info("%s: marked history %s failed", self.kind, rec["id"])
+        """Blocklist the release, delete the file, search again.
+
+        Refuses (raises CannotBlocklist, leaving the file alone) unless the grab can be blocklisted
+        first, otherwise the search could download the same release and loop.
+        """
+        recs = self.grab_records(download_id) if download_id else []
+        if not recs:
+            raise CannotBlocklist(f"no grab record for download {download_id!r}")
+        for rec in recs:
+            self.client.post(f"/history/failed/{rec['id']}").raise_for_status()
+            log.info("%s: marked history %s failed (blocklisted)", self.kind, rec["id"])
         path = "/episodefile" if self.kind == "sonarr" else "/moviefile"
         self.client.delete(f"{path}/{file_id}").raise_for_status()
         if self.kind == "sonarr":
