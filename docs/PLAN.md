@@ -6,7 +6,7 @@
 |---|---|
 | Hardware | Intel 11th gen i5 iGPU (Gen12 / Xe). Supports HEVC 8 and 10-bit encode via QSV/VAAPI. |
 | Host | Docker Compose inside a Proxmox LXC. `/dev/dri` passthrough still to do (see LXC_SETUP.md). |
-| Media | TV at `/mnt/user/TVShows` (LXC mount point). Movies path: TBC. |
+| Media | TV at `/mnt/user/TVShows` (LXC mount point). Movies at `/mnt/user/Movies`. |
 | Trigger | Sonarr/Radarr webhooks (On Import, On Upgrade). |
 | After replace | Tell Sonarr/Radarr to rescan the series/movie. |
 | No English audio | Delete file, mark release failed (blocklist), trigger a new search. |
@@ -123,7 +123,6 @@ All must pass, else the temp file is deleted and the original is kept:
    library.
 
 ## Open questions
-- Movies path inside the LXC?
 - Do Sonarr/Radarr run in the same LXC/Docker network, or elsewhere? (Affects URLs and
   path mapping.)
 - Should the existing library be processed too (backlog scan), or only new imports?

@@ -17,4 +17,4 @@ services:
       - ./config:/config
       - ./data:/data              # SQLite queue + Whisper model cache
       - /mnt/user/TVShows:/mnt/user/TVShows
-      # - /mnt/user/Movies:/mnt/user/Movies   # TBC
+      - /mnt/user/Movies:/mnt/user/Movies

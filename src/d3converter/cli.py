@@ -1,4 +1,4 @@
-"""Entry point: `d3converter serve | process <file> | selftest`."""
+"""Entry point: `d3converter serve | queue <file>... | process <file> | selftest`."""
 from __future__ import annotations
 
 import argparse
@@ -14,7 +14,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(prog="d3converter")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve", help="run webhook server and worker")
-    p = sub.add_parser("process", help="process one file now (respects DRY_RUN)")
+    qp = sub.add_parser("queue", help="add files to the queue (shows in the web UI)")
+    qp.add_argument("paths", nargs="+")
+    p = sub.add_parser("process", help="process one file now in this shell, not recorded in the UI (respects DRY_RUN)")
     p.add_argument("path")
     sub.add_parser("selftest", help="check ffmpeg and the iGPU encoder")
     args = ap.parse_args()
@@ -25,10 +27,18 @@ def main() -> None:
         from .api import create_app
         from .jobs import Queue
         from .worker import loop
-        q = Queue(s.data_dir)
+        q = Queue(s.data_dir, recover=True)
         threading.Thread(target=loop, args=(q, s), daemon=True).start()
         uvicorn.run(create_app(q, s), host="0.0.0.0", port=s.raw.get("listen_port", 8585))
-    elif args.cmd == "process":
+    elif args.cmd == "queue":
+        from pathlib import Path
+        from .jobs import Queue
+        q = Queue(s.data_dir)
+        for path in args.paths:
+            if not Path(path).is_file():
+                print(f"not found: {path}")
+                continue
+            print(("queued: " if q.add(path, "manual", {}) else "already queued: ") + path)
         from .worker import process
         print(process(args.path, s))
     elif args.cmd == "selftest":
