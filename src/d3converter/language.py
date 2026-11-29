@@ -40,8 +40,11 @@ def _clip(path: str, audio_pos: int, start: float, seconds: int):
 
 
 def detect_audio(info: MediaInfo, model: str, threshold: float, seconds: int, points: list[float],
-                 on_track=None) -> dict[int, str]:
-    """Return {stream_index: ENGLISH|NOT_ENGLISH|UNKNOWN} for each audio stream."""
+                 on_track=None, on_result=None) -> dict[int, str]:
+    """Return {stream_index: ENGLISH|NOT_ENGLISH|UNKNOWN} for each audio stream.
+
+    `on_result(stream_index, verdict, heard)` is called as each track is done; `heard` is the
+    language Whisper thought most likely (ISO 639-1 code, e.g. "es"), or "" if it heard no speech."""
     whisper = _whisper(model)
     results: dict[int, str] = {}
     streams = info.of("audio")
@@ -49,6 +52,7 @@ def detect_audio(info: MediaInfo, model: str, threshold: float, seconds: int, po
         if on_track:
             on_track(pos, len(streams))
         probs: list[float] = []
+        heard: dict[str, float] = {}
         for p in points:
             audio = _clip(info.path, pos, info.duration * p, seconds)
             if audio.size < 16000 * 3:
@@ -59,6 +63,8 @@ def detect_audio(info: MediaInfo, model: str, threshold: float, seconds: int, po
             if meta.duration_after_vad and meta.duration_after_vad > 3:
                 all_probs = dict(meta.all_language_probs or [])
                 probs.append(all_probs.get("en", 0.0))
+                if meta.language:
+                    heard[meta.language] = heard.get(meta.language, 0.0) + (meta.language_probability or 0.0)
         if not probs:
             results[stream.index] = UNKNOWN
         else:
@@ -69,8 +75,11 @@ def detect_audio(info: MediaInfo, model: str, threshold: float, seconds: int, po
                 results[stream.index] = MAYBE
             else:
                 results[stream.index] = NOT_ENGLISH
-        log.info("audio stream %s tagged=%s -> %s (%s)", stream.index, stream.language,
-                 results[stream.index], [round(x, 2) for x in probs])
+        top = max(heard, key=heard.get) if heard else ""
+        log.info("audio stream %s tagged=%s -> %s (%s, heard %s)", stream.index, stream.language,
+                 results[stream.index], [round(x, 2) for x in probs], top or "nothing")
+        if on_result:
+            on_result(stream.index, results[stream.index], top)
     return results
 
 
@@ -112,8 +121,12 @@ def _by_tag(s: Stream, keep_untagged: bool = False) -> str:
     return UNKNOWN
 
 
-def detect_subtitles(info: MediaInfo, keep_untagged_image_subs: bool = False) -> dict[int, str]:
-    """Return {stream_index: ENGLISH|NOT_ENGLISH|UNKNOWN} for each subtitle stream."""
+def detect_subtitles(info: MediaInfo, keep_untagged_image_subs: bool = False,
+                     heard: dict[int, str] | None = None) -> dict[int, str]:
+    """Return {stream_index: ENGLISH|NOT_ENGLISH|UNKNOWN} for each subtitle stream.
+
+    If `heard` is given, it is filled with {stream_index: detected language name} for text tracks
+    that had enough text to read (e.g. "Spanish")."""
     from lingua import Language
     subs = info.of("subtitle")
     texts = _sub_texts(info.path, [s for s in subs if s.is_text_sub])
@@ -131,5 +144,7 @@ def detect_subtitles(info: MediaInfo, keep_untagged_image_subs: bool = False) ->
             else:
                 lang = _lingua().detect_language_of(text)
                 results[s.index] = ENGLISH if lang == Language.ENGLISH else NOT_ENGLISH
+                if heard is not None and lang is not None:
+                    heard[s.index] = lang.name.title()
         log.info("subtitle stream %s (%s) tagged=%s -> %s", s.index, s.codec, s.language, results[s.index])
     return results

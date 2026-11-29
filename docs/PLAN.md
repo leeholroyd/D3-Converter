@@ -31,10 +31,17 @@ Web UI (:8585) ──queue──▶                                            �
   Optional `WEBHOOK_TOKEN` is checked as `?token=`.
 - **Queue** (`jobs.py`): SQLite table of jobs with status and live step/progress, so restarts don't
   lose work and the same file is never queued twice. A job interrupted by a crash or restart is
-  retried, up to 3 attempts.
+  retried, up to 3 attempts. Queued jobs run in `pos` order (new jobs go to the back) and can be
+  reordered or removed; running and finished jobs can't. Each job also stores `findings`: JSON
+  of what each step found (video details; every audio/subtitle track with its tag, detected
+  language and whether it is kept), which the UI draws under the step bar.
 - **Worker** (`worker.py`): one job at a time, reporting its step (1 to 6) and progress to the queue.
-- **Web UI** (`static/index.html`, served at `/`): stats, current job with step and ETA, manual
-  queue box, history. JSON at `/api/jobs` and `/api/stats`; `/health` for the container healthcheck.
+- **Web UI** (`static/index.html`, served at `/`): stats, current job with step, ETA and per-step
+  findings (tracks coloured kept/removed), the queue with move/remove buttons, manual queue box,
+  history. JSON at `/api/jobs`, `/api/queue` and `/api/stats`; `/health` for the container
+  healthcheck. Endpoints that change the queue (`POST /api/queue`, `POST /api/queue/<id>/move`,
+  `DELETE /api/queue/<id>`) check `WEBHOOK_TOKEN` like the webhooks do; the page passes on the
+  `?token=` it was opened with.
 
 Job statuses: `queued`, `running`, `done` (Converted), `skipped`, `review` (Needs review: unsure,
 file untouched), `no_english` (Rejected), `failed`.

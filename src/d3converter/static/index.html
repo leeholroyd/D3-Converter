@@ -41,10 +41,34 @@ td.detail{max-width:360px;color:var(--muted);word-break:break-word}
 .s-no_english,.s-review{background:var(--warnbg);color:var(--warn)}.s-running{background:var(--infobg);color:var(--info)}
 .s-queued,.s-skipped{background:var(--greybg);color:var(--grey)}
 #msg{margin-top:6px;font-size:13px}
-.steps{display:flex;gap:4px;margin:10px 0 2px}
-.steps span{flex:1;height:4px;border-radius:99px;background:var(--greybg)}
-.steps span.done{background:var(--ok)}.steps span.cur{background:var(--accent)}
 .steplabel{font-weight:600}
+.stepgrid{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin:10px 0 4px}
+.stepgrid>div{min-width:0}
+.stepgrid .seg{height:4px;border-radius:99px;background:var(--greybg)}
+.stepgrid .done .seg{background:var(--ok)}.stepgrid .cur .seg{background:var(--accent)}
+.stepgrid .t{font-size:12px;font-weight:600;margin-top:6px}
+.stepgrid .f{font-size:12px;color:var(--muted);word-break:break-word}
+.stepgrid .todo .t{color:var(--muted);font-weight:500}
+@media (max-width:700px){.stepgrid{grid-template-columns:1fr 1fr}}
+.tracks{display:flex;flex-direction:column;gap:6px;margin-top:10px}
+.tracks .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.tracks .k{font-size:12px;color:var(--muted);width:72px;flex:none}
+.tr{display:inline-flex;gap:6px;align-items:center;padding:3px 9px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid transparent}
+.tr small{font-weight:500;opacity:.85}
+.tr.keep{background:var(--okbg);color:var(--ok)}.tr.drop{background:var(--badbg);color:var(--bad)}.tr.drop b{text-decoration:line-through}
+.tr.unsure{background:var(--warnbg);color:var(--warn)}.tr.pending{background:var(--greybg);color:var(--grey);border-style:dashed;border-color:var(--line)}
+.legend{font-size:12px;color:var(--muted);margin-top:8px;display:flex;gap:10px;flex-wrap:wrap}
+.legend i{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:4px;vertical-align:-1px}
+details summary{cursor:pointer;color:var(--accent);font-size:12px}
+.qlist{list-style:none;margin:0;padding:0}
+.qlist li{display:flex;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--line)}
+.qlist li:last-child{border-bottom:0}
+.qlist .pos{color:var(--muted);width:24px;text-align:right;font-variant-numeric:tabular-nums;flex:none}
+.qlist .nm{flex:1;min-width:0;word-break:break-word}
+.qlist .btns{display:flex;gap:4px;flex:none}
+.ib{padding:4px 8px;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:6px;font-weight:500;line-height:1}
+.ib:disabled{opacity:.35;cursor:default}
+.ib.del{color:var(--bad)}
 </style>
 </head>
 <body>
@@ -54,6 +78,12 @@ td.detail{max-width:360px;color:var(--muted);word-break:break-word}
   <section class="tiles" id="tiles"></section>
 
   <section class="card" id="now"><h2>Now processing</h2><div id="running" class="muted">Idle</div></section>
+
+  <section class="card">
+    <h2>Up next</h2>
+    <ul class="qlist" id="qlist"><li class="muted">Queue is empty</li></ul>
+    <div id="qmsg" class="muted"></div>
+  </section>
 
   <section class="card">
     <h2>Queue a file</h2>
@@ -75,13 +105,89 @@ const STEPS=[["probe","Reading file info"],["audio","Checking audio language"],[
   ["encode","Encoding to HEVC"],["verify","Verifying new file"],["replace","Replacing original"]];
 const stepOf=k=>{ if(k==="remux") return [4,"Removing extra tracks (no re-encode)"];
   const i=STEPS.findIndex(s=>s[0]===k); return i<0?[0,"Starting"]:[i+1,STEPS[i][1]]; };
+const VERDICT={english:"English",not_english:"not English",maybe_english:"maybe English",unknown:"no speech heard",pending:"checking…"};
+let langName=c=>c;
+// Turns codes like "es" or "spa" into "Spanish"; names that are already words are left alone.
+try{ const dn=new Intl.DisplayNames(["en"],{type:"language"}); langName=c=>{ if(!/^[a-z]{2,3}$/.test(c)) return c; try{return dn.of(c)||c}catch(e){return c} }; }catch(e){}
+const CODEC={hdmv_pgs_subtitle:"PGS",dvd_subtitle:"VobSub",subrip:"SRT",mov_text:"MP4 text",truehd:"TrueHD",eac3:"E-AC3",dts:"DTS",ac3:"AC3",aac:"AAC",flac:"FLAC",opus:"Opus"};
+const CH={1:"mono",2:"stereo",6:"5.1",8:"7.1"};
+const plural=(n,w)=>`${n} ${w}${n===1?"":"s"}`;
+// One track as a coloured chip: green kept, red removed, amber unsure, dashed grey still checking.
+function trackChip(t,kind){
+  let cls="pending";
+  if(t.keep===true) cls="keep"; else if(t.keep===false) cls="drop";
+  else if(t.verdict==="english") cls="keep"; else if(t.verdict==="not_english") cls="drop";
+  else if(t.verdict!=="pending") cls="unsure";
+  let lang=t.heard?langName(t.heard):"";
+  if(!lang){ if(t.verdict==="english") lang="English";
+    else if(kind==="sub"&&t.verdict!=="pending") lang=t.tag&&t.tag!=="und"?langName(t.tag):"untagged";
+    else lang=VERDICT[t.verdict]||t.verdict; }
+  const bits=[CODEC[t.codec]||t.codec.toUpperCase()];
+  if(kind==="audio"&&t.channels) bits.push(CH[t.channels]||t.channels+"ch");
+  if(kind==="sub"&&t.forced) bits.push("forced");
+  if(kind==="sub"&&!t.text) bits.push("image, judged by tag");
+  if(t.tag&&t.tag!=="und") bits.push("tagged "+t.tag); else bits.push("untagged");
+  const what=t.keep===true?"kept":t.keep===false?"removed":"";
+  return `<span class="tr ${cls}" title="${esc(t.title||"")}"><b>${esc(lang)}</b> <small>${esc(bits.join(" · "))}${what?" · "+what:""}</small></span>`;
+}
+function tracksHtml(f){
+  if(!f||(!f.audio&&!f.subtitles)) return "";
+  const row=(k,list,kind)=>list&&list.length?`<div class="row"><span class="k">${k}</span>${list.map(t=>trackChip(t,kind)).join("")}</div>`:"";
+  return `<div class="tracks">${row("Audio",f.audio,"audio")}${row("Subtitles",f.subtitles,"sub")}</div>`;
+}
+function tally(list){
+  if(!list) return "";
+  if(!list.length) return "none";
+  if(list.some(t=>t.verdict==="pending")) return `${list.filter(t=>t.verdict!=="pending").length} of ${list.length} checked`;
+  const k=list.filter(t=>t.keep===true).length, d=list.filter(t=>t.keep===false).length;
+  return k+d?`${k} kept, ${d} removed`:plural(list.length,"track")+" checked";
+}
+// What each step found, shown under its segment of the step bar.
+function stepFound(key,f){
+  if(!f) return "";
+  if(key==="probe"&&f.probe){ const p=f.probe;
+    return [p.codec,p.width?`${p.width}×${p.height}`:"",p.ten_bit?"10-bit":"",p.dolby_vision?"Dolby Vision":p.hdr?"HDR":"",
+            p.duration_min?p.duration_min+" min":"",gb(p.size),plural(p.audio,"audio"),plural(p.subtitles,"sub")].filter(Boolean).join(" · "); }
+  if(key==="audio") return tally(f.audio);
+  if(key==="subtitles") return tally(f.subtitles);
+  if(key==="encode"&&f.encode) return f.encode.detail;
+  if(key==="verify"&&f.verify) return f.verify.ok?`OK · ${gb(f.verify.size_after)} (${f.verify.saved_pct}% smaller)`:f.verify.detail;
+  return "";
+}
 function runningHtml(j){
-  const [n,label]=stepOf(j.stage);
-  const segs=STEPS.map((_,i)=>`<span class="${i+1<n?"done":i+1===n?"cur":""}"></span>`).join("");
+  const [n,label]=stepOf(j.stage), f=j.findings||{};
+  const segs=STEPS.map(([k,l],i)=>{
+    const cls=i+1<n?"done":i+1===n?"cur":"todo";
+    const lab=k==="encode"&&(j.stage==="remux"||(f.encode&&f.encode.mode==="remux"))?"Removing tracks":l;
+    return `<div class="${cls}"><div class="seg"></div><div class="t">${esc(lab)}</div><div class="f">${esc(stepFound(k,f))}</div></div>`;
+  }).join("");
   return `<div><strong>${esc(name(j.path))}</strong></div>
-    <div class="steps">${segs}</div>
+    <div class="stepgrid">${segs}</div>
     <div><span class="steplabel">Step ${n||"–"}/6 · ${esc(label)}</span>${j.eta?` <span class="muted">· ${esc(j.eta)}</span>`:""}</div>
-    ${j.progress!=null?`<div class="bar"><div style="width:${j.progress}%"></div></div><div class="muted">${j.progress.toFixed(1)}%</div>`:""}`;
+    ${j.progress!=null?`<div class="bar"><div style="width:${j.progress}%"></div></div><div class="muted">${j.progress.toFixed(1)}%</div>`:""}
+    ${tracksHtml(f)}
+    ${f.audio||f.subtitles?`<div class="legend"><span><i style="background:var(--ok)"></i>English, kept</span><span><i style="background:var(--bad)"></i>other language, removed</span><span><i style="background:var(--warn)"></i>unsure</span><span><i style="background:var(--greybg);border:1px dashed var(--muted)"></i>still checking</span></div>`:""}`;
+}
+// Mutating calls carry ?token= when the page was opened with one (needed if WEBHOOK_TOKEN is set).
+const TOKEN=new URLSearchParams(location.search).get("token");
+const withToken=u=>TOKEN?u+(u.includes("?")?"&":"?")+"token="+encodeURIComponent(TOKEN):u;
+const tokenHint=r=>r.status===401?"Wrong or missing token: open this page as …:8585/?token=YOUR_WEBHOOK_TOKEN":"";
+function queueHtml(list){
+  if(!list.length) return '<li class="muted">Queue is empty</li>';
+  return list.map((j,i)=>`<li><span class="pos">${i+1}</span><span class="nm" title="${esc(j.path)}">${esc(name(j.path))}</span>
+    <span class="btns">
+      <button class="ib" data-act="top" data-id="${j.id}" title="Move to top" ${i===0?"disabled":""}>⤒</button>
+      <button class="ib" data-act="up" data-id="${j.id}" title="Move up" ${i===0?"disabled":""}>↑</button>
+      <button class="ib" data-act="down" data-id="${j.id}" title="Move down" ${i===list.length-1?"disabled":""}>↓</button>
+      <button class="ib del" data-act="delete" data-id="${j.id}" title="Remove from queue">✕</button>
+    </span></li>`).join("");
+}
+async function queueAction(act,id){
+  const r=act==="delete"?await fetch(withToken(`api/queue/${id}`),{method:"DELETE"})
+                       :await fetch(withToken(`api/queue/${id}/move?to=${act}`),{method:"POST"});
+  const d=await r.json().catch(()=>({}));
+  $("qmsg").textContent=r.ok?"":(tokenHint(r)||d.detail||"That didn't work.");
+  refresh();
 }
 const LABEL={done:"Converted",no_english:"Rejected",review:"Needs review",failed:"Failed",skipped:"Skipped",queued:"Queued",running:"Running"};
 const FILTERS=[["","All"],["done","Converted"],["no_english","Rejected (no English)"],["review","Needs review"],["failed","Failed"],["skipped","Skipped"],["queued","Queued"]];
@@ -98,10 +204,11 @@ function chips(){ $("chips").innerHTML=FILTERS.map(([k,l])=>`<button class="chip
 
 async function refresh(){
   try{
-    const [st, jobs, running] = await Promise.all([
+    const [st, jobs, running, queued] = await Promise.all([
       fetch("api/stats").then(r=>r.json()),
       fetch("api/jobs?limit=300"+(filter?"&status="+filter:"")).then(r=>r.json()),
-      fetch("api/jobs?status=running").then(r=>r.json())]);
+      fetch("api/jobs?status=running").then(r=>r.json()),
+      fetch("api/queue").then(r=>r.json())]);
     const c=st.counts||{};
     $("mode").innerHTML=st.dry_run?'<span class="pill s-no_english">DRY RUN: nothing is replaced</span>':'<span class="pill s-done">Live</span>';
     const saved=st.dry_run?st.dry_run_saved_bytes:st.saved_bytes;
@@ -111,24 +218,29 @@ async function refresh(){
       [c.skipped||0,"Skipped"],[(c.queued||0)+(c.running||0),"Queued / running"]
     ].map(([n,l])=>`<div class="tile"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`).join("");
     $("running").innerHTML=running.length?running.map(runningHtml).join("<hr>"):"Idle";
+    if(!document.querySelector("#qlist .sure")) $("qlist").innerHTML=queueHtml(queued);  // keep a pending "Remove?"
     $("rows").innerHTML=jobs.map(j=>{
       const sv=j.size_before&&j.size_after?j.size_before-j.size_after:null;
       return `<tr><td>${when(j.updated)}</td><td class="file" title="${esc(j.path)}">${esc(name(j.path))}</td>
         <td>${pill(j.status)}</td><td class="num">${gb(j.size_before)}</td><td class="num">${gb(j.size_after)}</td>
         <td class="num">${sv!=null?gb(sv)+` (${Math.round(100*sv/j.size_before)}%)`:""}</td>
-        <td class="detail">${esc(j.detail)}</td></tr>`}).join("")||'<tr><td colspan="7" class="muted">Nothing yet</td></tr>';
+        <td class="detail">${esc(j.detail)}${j.status!=="running"&&tracksHtml(j.findings)?`<details><summary>Tracks</summary>${tracksHtml(j.findings)}</details>`:""}</td></tr>`}).join("")||'<tr><td colspan="7" class="muted">Nothing yet</td></tr>';
     $("updated").textContent="updated "+new Date().toLocaleTimeString();
   }catch(e){ $("updated").textContent="can't reach server"; }
 }
 
 $("qform").onsubmit=async e=>{
   e.preventDefault();
-  const r=await fetch("api/queue",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:$("qpath").value})});
+  const r=await fetch(withToken("api/queue"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:$("qpath").value})});
   const d=await r.json().catch(()=>({}));
-  $("msg").textContent=r.ok?(d.queued?"Queued.":"Already in the queue."):(d.detail||"Could not queue that file.");
+  $("msg").textContent=r.ok?(d.queued?"Queued.":"Already in the queue."):(tokenHint(r)||d.detail||"Could not queue that file.");
   if(r.ok) $("qpath").value="";
   refresh();
 };
+$("qlist").onclick=e=>{ const b=e.target.closest("button[data-act]"); if(!b||b.disabled) return;
+  if(b.dataset.act==="delete"&&!b.classList.contains("sure")){ b.classList.add("sure"); b.textContent="Remove?";
+    setTimeout(()=>{ b.classList.remove("sure"); b.textContent="✕"; },4000); return; }
+  b.classList.remove("sure"); b.disabled=true; queueAction(b.dataset.act,b.dataset.id); };
 chips(); refresh(); setInterval(refresh,5000);
 </script>
 </body>

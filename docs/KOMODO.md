@@ -36,7 +36,8 @@ SONARR_URL=http://<sonarr-host>:8989
 SONARR_API_KEY=
 RADARR_URL=http://<radarr-host>:7878
 RADARR_API_KEY=
-# Optional: webhooks must then call ...?token=<value>
+# Optional: webhooks must then call ...?token=<value>, and the web UI's queue buttons need
+# the page opened as http://<lxc-ip>:8585/?token=<value>
 WEBHOOK_TOKEN=
 # Keep history from the old deployment:
 DATA_DIR=/opt/d3-converter/data

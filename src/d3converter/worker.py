@@ -30,6 +30,7 @@ class Result:
 
 
 Report = Callable[..., None]
+Found = Callable[[str, object], None]
 
 # The six steps shown in the UI. "remux" is step 4 when the video is already HEVC.
 STEPS = ["probe", "audio", "subtitles", "encode", "verify", "replace"]
@@ -39,12 +40,42 @@ def _noop(*_a, **_k) -> None:
     pass
 
 
-def process(path: str, s: Settings, report: Report = _noop) -> Result:
+def _track(st) -> dict:
+    """One audio or subtitle track as shown in the UI."""
+    raw = st.raw
+    return {"index": st.index, "codec": st.codec, "tag": st.language, "title": st.title,
+            "channels": raw.get("channels"), "forced": bool(raw.get("disposition", {}).get("forced")),
+            "text": st.is_text_sub, "verdict": "pending", "heard": "", "keep": None}
+
+
+def _video_found(info) -> dict:
+    v = info.video
+    out = {"duration_min": round(info.duration / 60), "size": info.size,
+           "audio": len(info.of("audio")), "subtitles": len(info.of("subtitle"))}
+    if v:
+        out.update(codec=CODEC_NAMES.get(v.codec, v.codec.upper()), width=v.raw.get("width"),
+                   height=v.raw.get("height"), ten_bit="10" in (v.raw.get("pix_fmt") or ""),
+                   hdr=v.raw.get("color_transfer") in ("smpte2084", "arib-std-b67"),
+                   dolby_vision=info.is_dolby_vision)
+    return out
+
+
+def process(path: str, s: Settings, report: Report = _noop, found: Found = _noop) -> Result:
     """Process one file. Does not talk to Sonarr/Radarr. `report(stage, progress, note)` gets live updates;
-    stage is one of STEPS (encode/remux share step 4)."""
+    stage is one of STEPS (encode/remux share step 4). `found(step, value)` records what a step found
+    (video details, every track with its language and whether it is kept) for the UI."""
     log.info("probing %s", path)
     report("probe")
     info = probe(path)
+    found("probe", _video_found(info))
+    audio_rows = {st.index: _track(st) for st in info.of("audio")}
+    sub_rows = {st.index: _track(st) for st in info.of("subtitle")}
+    found("audio", list(audio_rows.values()))
+    found("subtitles", list(sub_rows.values()))
+
+    def audio_done(index, verdict, heard):
+        audio_rows[index].update(verdict=verdict, heard=heard)
+        found("audio", list(audio_rows.values()))
     log.info("found %d audio, %d subtitle tracks; video %s, %.0f min, %.2f GB",
              len(info.of("audio")), len(info.of("subtitle")), info.video.codec if info.video else "none",
              info.duration / 60, info.size / 1e9)
@@ -58,13 +89,23 @@ def process(path: str, s: Settings, report: Report = _noop) -> Result:
     audio_langs = language.detect_audio(
         info, a.get("whisper_model", "small"), a.get("english_threshold", 0.6),
         a.get("sample_seconds", 30), a.get("sample_points", [0.1, 0.4, 0.7]),
-        on_track=lambda i, n: report("audio", 100 * i / n, f"track {i + 1} of {n}"))
+        on_track=lambda i, n: report("audio", 100 * i / n, f"track {i + 1} of {n}"), on_result=audio_done)
     log.info("detecting subtitle languages")
     report("subtitles", None, f"{len(info.of('subtitle'))} tracks to check")
-    sub_langs = language.detect_subtitles(info, s.get("subtitles", "keep_untagged_image_subs", False))
+    heard: dict[int, str] = {}
+    sub_langs = language.detect_subtitles(info, s.get("subtitles", "keep_untagged_image_subs", False), heard)
     plan = make_plan(info, audio_langs, sub_langs,
                      tuple(s.get("video", "skip_codecs", None) or DEFAULT_SKIP_CODECS))
     log.info("plan for %s: %s", path, plan)
+    for idx, row in sub_rows.items():
+        row.update(verdict=sub_langs.get(idx, "unknown"), heard=heard.get(idx, ""))
+    if not (plan.no_english_audio or plan.needs_review):  # otherwise nothing is kept or removed
+        for idx, row in audio_rows.items():
+            row["keep"] = idx in plan.keep_audio
+        for idx, row in sub_rows.items():
+            row["keep"] = idx in plan.keep_subs
+    found("audio", list(audio_rows.values()))
+    found("subtitles", list(sub_rows.values()))
 
     if plan.no_english_audio:
         return Result("no_english", plan.reason, info.size)
@@ -73,7 +114,7 @@ def process(path: str, s: Settings, report: Report = _noop) -> Result:
     if plan.nothing_to_do:
         return Result("skipped", plan.reason, info.size)
 
-    new, out, note = _encode_and_verify(info, plan, s, report)
+    new, out, note = _encode_and_verify(info, plan, s, report, found)
     if new is None:
         return Result(out, note, info.size)  # out holds the status here
 
@@ -114,7 +155,7 @@ def _replace(info, out: Path) -> None:
         src.unlink(missing_ok=True)
 
 
-def _encode_and_verify(info, plan, s: Settings, report: Report):
+def _encode_and_verify(info, plan, s: Settings, report: Report, found: Found = _noop):
     """Encode (or remux) and verify.
 
     Returns (new_info, out_path, note) on success, or (None, status, why) when nothing should be
@@ -122,22 +163,31 @@ def _encode_and_verify(info, plan, s: Settings, report: Report):
     original video untouched.
     """
     stage = "encode" if plan.reencode else "remux"
+    v = info.video
+    src = CODEC_NAMES.get(v.codec, v.codec.upper()) if v else "?"
+    found("encode", {"mode": stage, "detail": f"{src} to HEVC 10-bit on the iGPU" if plan.reencode
+                     else f"video copied ({src}), removing tracks only"})
     report(stage, 0.0, "starting")
     out = encode.run(info, plan, s.raw.get("video", {}),
                      on_progress=lambda pct, eta: report(stage, pct, f"ETA {eta}"))
     log.info("verifying output")
     report("verify", None, "decode check" if plan.reencode else "read check")
     try:
-        return verify(info, out, plan, s.raw.get("verify", {})), out, ""
+        new = verify(info, out, plan, s.raw.get("verify", {}))
+        saved = 100 * (1 - new.size / info.size) if info.size else 0
+        found("verify", {"ok": True, "size_after": new.size, "saved_pct": round(saved, 1)})
+        return new, out, ""
     except TooLittleSaving as e:
+        found("verify", {"ok": False, "detail": f"{e}; retrying as remux" if plan.drops_tracks else str(e)})
         out.unlink(missing_ok=True)
         if not plan.drops_tracks:
             return None, "skipped", f"kept original: {e}"
         log.info("%s; remuxing to strip tracks instead", e)
         plan.reencode = False
-        new, out, note = _encode_and_verify(info, plan, s, report)
+        new, out, note = _encode_and_verify(info, plan, s, report, found)
         return (new, out, f" ({e}, so the video was copied instead)") if new else (new, out, note)
     except VerifyError as e:
+        found("verify", {"ok": False, "detail": str(e)[:300]})
         out.unlink(missing_ok=True)
         return None, "failed", f"verify: {e}"
 
@@ -218,7 +268,8 @@ def loop(q: Queue, s: Settings) -> None:
         payload = json.loads(job["payload"])
         report = lambda stage, progress=None, note="", _id=job["id"]: q.set_stage(_id, stage, progress, note)
         try:
-            res = process(job["path"], s, report)
+            found = lambda step, value, _id=job["id"]: q.set_found(_id, step, value)
+            res = process(job["path"], s, report, found)
         except Exception as e:  # noqa: BLE001
             log.exception("job %s failed", job["id"])
             res = Result("failed", str(e)[:1000])

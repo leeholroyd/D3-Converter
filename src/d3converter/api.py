@@ -74,6 +74,27 @@ def create_app(q: Queue, s: Settings) -> FastAPI:
             raise HTTPException(400, "not a video file this container can see")
         return {"queued": q.add(str(p), "manual", {})}
 
+    @app.get("/api/queue")
+    def queue_list():
+        """Queued jobs in the order they will be processed."""
+        return q.queued()
+
+    @app.delete("/api/queue/{job_id}")
+    def queue_remove(job_id: int, request: Request):
+        check_token(request)
+        if not q.remove(job_id):
+            raise HTTPException(409, "only queued jobs can be removed (it may have just started)")
+        return {"removed": job_id}
+
+    @app.post("/api/queue/{job_id}/move")
+    def queue_move(job_id: int, request: Request, to: str = "up"):
+        check_token(request)
+        if to not in ("up", "down", "top", "bottom"):
+            raise HTTPException(400, "to must be up, down, top or bottom")
+        if not q.move(job_id, to):
+            raise HTTPException(409, "only queued jobs can be moved (it may have just started)")
+        return {"moved": job_id, "to": to}
+
     @app.get("/health")
     def health():
         return {"ok": True, "dry_run": s.dry_run}

@@ -95,7 +95,13 @@ original is re-checked first, so a file Sonarr/Radarr upgraded mid-encode isn't 
 
 **One worker, SQLite queue.** One encode at a time keeps the iGPU and CPU predictable. SQLite
 survives restarts, prevents queueing the same file twice, and caps retries of a job that keeps
-crashing the container.
+crashing the container. Order is a `pos` column rather than the id, so queued jobs can be
+reordered from the UI; moves and deletes only ever match `status='queued'`, so the job the worker
+has already picked up can't be pulled out from under it.
+
+**Findings stored per job.** Each step writes what it found (tracks, detected language, keep or
+remove) to the job's `findings` JSON as it goes, so the UI shows decisions live and keeps them in
+the history, without parsing logs.
 
 **Prebuilt image + Komodo.** GitHub Actions builds the image (with SBOM and provenance) on every
 merge; Komodo pulls it, so the LXC needs no source checkout or build tools, and a branch can be
