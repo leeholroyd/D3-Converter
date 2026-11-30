@@ -341,3 +341,75 @@ def test_findings_record_tracks_kept_and_removed(tmp_path, monkeypatch):
     assert [(t["heard"], t["keep"]) for t in f["audio"]] == [("en", True), ("es", False)]
     assert [(t["heard"], t["keep"]) for t in f["subtitles"]] == [("English", True), ("Spanish", False)]
     assert f["audio"][0]["channels"] == 6
+
+
+# ---------- end to end: a rejected file really gets deleted ----------
+
+def _sonarr_download_payload(path: Path) -> dict:
+    """Trimmed copy of the JSON Sonarr v4 posts on an "On Import" (Download) webhook."""
+    return {"eventType": "Download", "isUpgrade": False, "downloadId": "ABC123",
+            "series": {"id": 11, "title": "Show", "path": str(path.parent)},
+            "episodes": [{"id": 101, "episodeNumber": 1, "seasonNumber": 1}],
+            "episodeFile": {"id": 55, "relativePath": path.name, "path": str(path)}}
+
+
+def _fake_sonarr(media: Path, calls: list):
+    """A stand-in Sonarr that, like the real one, removes the file from disk on DELETE /episodefile."""
+    def handler(req):
+        calls.append((req.method, req.url.path))
+        if req.url.path.endswith("/history"):
+            return httpx.Response(200, json={"records": [
+                {"id": 9, "downloadId": req.url.params["downloadId"], "eventType": "grabbed"}]})
+        if req.method == "DELETE" and req.url.path == "/api/v3/episodefile/55":
+            media.unlink()
+        return httpx.Response(200, json={})
+    return _fake_arr(handler)
+
+
+def _reject_run(tmp_path, monkeypatch, *, dry_run: bool, source: str = "sonarr", grab: bool = True):
+    from fastapi.testclient import TestClient
+    from d3converter.api import create_app
+    media = tmp_path / "Show S01E01.mkv"
+    media.write_bytes(b"video")
+    q = Queue(tmp_path)
+    s = worker.Settings(dry_run=dry_run, sonarr_url="http://sonarr", sonarr_key="k")
+    if source == "sonarr":
+        r = TestClient(create_app(q, s)).post("/webhook/sonarr", json=_sonarr_download_payload(media))
+        assert r.json() == {"queued": True}
+    else:
+        q.add(str(media), "manual", {})
+    calls: list = []
+    fake = _fake_sonarr(media, calls)
+    if not grab:
+        fake.grab_records = lambda _id: []
+    monkeypatch.setattr(worker, "_arr", lambda _s, src: fake if src == "sonarr" else None)
+    monkeypatch.setattr(worker, "process", lambda path, *_a, **_k: worker.Result(
+        "no_english", "no English audio detected", Path(path).stat().st_size))
+    res = worker.run_job(q, s, q.next())
+    return media, calls, res, q.recent(1)[0]
+
+
+def test_live_reject_deletes_blocklists_and_researches(tmp_path, monkeypatch):
+    media, calls, res, row = _reject_run(tmp_path, monkeypatch, dry_run=False)
+    assert not media.exists()
+    assert calls == [("GET", "/api/v3/history"), ("POST", "/api/v3/history/failed/9"),
+                     ("DELETE", "/api/v3/episodefile/55"), ("POST", "/api/v3/command")]
+    assert row["status"] == "no_english" and "deleted, blocklisted and re-searched" in row["detail"]
+
+
+def test_dry_run_reject_keeps_file_and_says_so(tmp_path, monkeypatch):
+    media, calls, res, row = _reject_run(tmp_path, monkeypatch, dry_run=True)
+    assert media.exists() and calls == []
+    assert "DRY RUN: file kept" in row["detail"]
+
+
+def test_manual_reject_keeps_file_and_says_so(tmp_path, monkeypatch):
+    media, calls, res, row = _reject_run(tmp_path, monkeypatch, dry_run=False, source="manual")
+    assert media.exists() and calls == []
+    assert "file kept because it was queued by hand" in row["detail"]
+
+
+def test_reject_without_grab_record_is_review_and_kept(tmp_path, monkeypatch):
+    media, calls, res, row = _reject_run(tmp_path, monkeypatch, dry_run=False, grab=False)
+    assert media.exists() and ("DELETE", "/api/v3/episodefile/55") not in calls
+    assert row["status"] == "review" and "not deleted" in row["detail"]
