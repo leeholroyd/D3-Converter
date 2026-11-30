@@ -259,22 +259,39 @@ def _tell_arr(arr: Arr, job, payload: dict, res: Result, s: Settings, report: Re
             res.status = "review"
 
 
+def run_job(q: Queue, s: Settings, job: dict) -> Result:
+    """Process one queued job, tell Sonarr/Radarr, and record the outcome."""
+    payload = json.loads(job["payload"])
+    report = lambda stage, progress=None, note="", _id=job["id"]: q.set_stage(_id, stage, progress, note)
+    try:
+        found = lambda step, value, _id=job["id"]: q.set_found(_id, step, value)
+        res = process(job["path"], s, report, found)
+    except Exception as e:  # noqa: BLE001
+        log.exception("job %s failed", job["id"])
+        res = Result("failed", str(e)[:1000])
+    arr = _arr(s, job["source"])
+    if res.status == "no_english":
+        # Say plainly whether the file was really removed: "Rejected" alone doesn't tell you.
+        action = s.get("no_english_audio", "action", "fail_and_research")
+        if s.dry_run:
+            res.dry_run = True
+            res.detail += "; DRY RUN: file kept (live mode would delete, blocklist and re-search)"
+        elif action != "fail_and_research":
+            res.detail += f"; file kept (no_english_audio.action is {action!r})"
+        elif not arr:
+            who = "it was queued by hand" if job["source"] == "manual" else f"{job['source'].title()} isn't configured"
+            res.detail += f"; file kept because {who}, so there is nothing to re-grab it from"
+    if arr and not s.dry_run:
+        _tell_arr(arr, job, payload, res, s, report)
+    log.info("job %s %s: %s", job["id"], res.status, res.detail)
+    q.finish(job["id"], res.status, res.detail, res.size_before, res.size_after, res.dry_run)
+    return res
+
+
 def loop(q: Queue, s: Settings) -> None:
     while True:
         job = q.next()
         if not job:
             time.sleep(5)
             continue
-        payload = json.loads(job["payload"])
-        report = lambda stage, progress=None, note="", _id=job["id"]: q.set_stage(_id, stage, progress, note)
-        try:
-            found = lambda step, value, _id=job["id"]: q.set_found(_id, step, value)
-            res = process(job["path"], s, report, found)
-        except Exception as e:  # noqa: BLE001
-            log.exception("job %s failed", job["id"])
-            res = Result("failed", str(e)[:1000])
-        arr = _arr(s, job["source"])
-        if arr and not s.dry_run:
-            _tell_arr(arr, job, payload, res, s, report)
-        log.info("job %s %s: %s", job["id"], res.status, res.detail)
-        q.finish(job["id"], res.status, res.detail, res.size_before, res.size_after, res.dry_run)
+        run_job(q, s, job)
