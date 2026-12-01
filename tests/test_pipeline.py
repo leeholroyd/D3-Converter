@@ -413,3 +413,89 @@ def test_reject_without_grab_record_is_review_and_kept(tmp_path, monkeypatch):
     media, calls, res, row = _reject_run(tmp_path, monkeypatch, dry_run=False, grab=False)
     assert media.exists() and ("DELETE", "/api/v3/episodefile/55") not in calls
     assert row["status"] == "review" and "not deleted" in row["detail"]
+
+
+# ---------- deleting a rejected file by hand ----------
+
+def _rejected_job(tmp_path, *, source="sonarr", status="no_english", payload=None):
+    media = tmp_path / "Show S01E01.mkv"
+    media.write_bytes(b"video")
+    q = Queue(tmp_path)
+    q.add(str(media), source, payload if payload is not None else
+          {"item_id": 11, "file_id": 55, "episode_ids": [101], "download_id": "ABC123"})
+    jid = q.next()["id"]
+    q.finish(jid, status, "no English audio detected; file kept", media.stat().st_size)
+    return media, q, jid
+
+
+def _client(q, s):
+    from fastapi.testclient import TestClient
+    from d3converter.api import create_app
+    return TestClient(create_app(q, s))
+
+
+def test_delete_by_hand_goes_through_sonarr_then_rescans(tmp_path, monkeypatch):
+    media, q, jid = _rejected_job(tmp_path, status="review")
+    calls: list = []
+    fake = _fake_sonarr(media, calls)
+    monkeypatch.setattr(worker, "_arr", lambda _s, src: fake if src == "sonarr" else None)
+    s = worker.Settings(dry_run=False, webhook_token="t")
+    c = _client(q, s)
+    assert c.post(f"/api/jobs/{jid}/delete").status_code == 401
+    r = c.post(f"/api/jobs/{jid}/delete?token=t")
+    assert r.status_code == 200, r.text
+    assert not media.exists()
+    assert calls == [("GET", "/api/v3/history"), ("POST", "/api/v3/history/failed/9"),
+                     ("DELETE", "/api/v3/episodefile/55"), ("POST", "/api/v3/command")]
+    row = q.get(jid)
+    assert row["status"] == "deleted" and "deleted by hand: file deleted by Sonarr" in row["detail"]
+    assert "asked to rescan" in row["detail"]
+    assert c.post(f"/api/jobs/{jid}/delete?token=t").status_code == 409   # only once
+
+
+def test_delete_by_hand_falls_back_to_disk_when_sonarr_delete_fails(tmp_path, monkeypatch):
+    media, q, jid = _rejected_job(tmp_path)
+    calls = []
+
+    def handler(req):
+        calls.append((req.method, req.url.path))
+        if req.method == "DELETE":
+            return httpx.Response(404)
+        return httpx.Response(200, json={"records": []})
+    fake = _fake_arr(handler)
+    monkeypatch.setattr(worker, "_arr", lambda _s, src: fake if src == "sonarr" else None)
+    detail = worker.delete_by_hand(q, worker.Settings(dry_run=False), jid)
+    assert not media.exists() and ("POST", "/api/v3/command") in calls
+    assert detail.startswith("file deleted,") and "Sonarr asked to rescan" in detail
+
+
+def test_delete_by_hand_manual_job_finds_series_by_folder(tmp_path, monkeypatch):
+    media, q, jid = _rejected_job(tmp_path, source="manual", payload={})
+    sent = []
+
+    def handler(req):
+        if req.url.path.endswith("/series"):
+            return httpx.Response(200, json=[{"id": 3, "path": "/elsewhere"}, {"id": 11, "path": str(tmp_path)}])
+        sent.append(json.loads(req.content))
+        return httpx.Response(200, json={})
+    fake = _fake_arr(handler)
+    monkeypatch.setattr(worker, "_arr", lambda _s, src: fake if src == "sonarr" else None)
+    worker.delete_by_hand(q, worker.Settings(dry_run=False), jid)
+    assert not media.exists() and sent == [{"name": "RescanSeries", "seriesId": 11}]
+
+
+def test_delete_by_hand_refusals_leave_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "_arr", lambda *_: None)
+    media, q, jid = _rejected_job(tmp_path)
+    with pytest.raises(worker.DeleteRefused, match="DRY RUN"):
+        worker.delete_by_hand(q, worker.Settings(dry_run=True), jid)
+    media.write_bytes(b"a newer, bigger copy")           # Sonarr imported a new file at the same path
+    with pytest.raises(worker.DeleteRefused, match="changed"):
+        worker.delete_by_hand(q, worker.Settings(dry_run=False), jid)
+    q.add(str(media), "sonarr", {})                        # and queued it again
+    with pytest.raises(worker.DeleteRefused, match="queued again"):
+        worker.delete_by_hand(q, worker.Settings(dry_run=False), jid)
+    assert media.exists() and q.get(jid)["status"] == "no_english"
+    q.finish(q.next()["id"], "done", "ok")
+    with pytest.raises(worker.DeleteRefused, match="only Rejected"):
+        worker.delete_by_hand(q, worker.Settings(dry_run=False), jid + 1)

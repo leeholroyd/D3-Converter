@@ -34,6 +34,33 @@ class Arr:
         return [rec for rec in r.json().get("records", [])
                 if rec.get("downloadId") == download_id and rec.get("eventType") in ("grabbed", GRABBED)]
 
+    def blocklist(self, download_id: str | None) -> int:
+        """Mark the grab of this download as failed, so it is never fetched again. Returns how many
+        grabs were marked. If "Redownload Failed" is on in Sonarr/Radarr, this also starts a search."""
+        recs = self.grab_records(download_id) if download_id else []
+        self._mark_failed(recs)
+        return len(recs)
+
+    def _mark_failed(self, recs: list[dict]) -> None:
+        for rec in recs:
+            self.client.post(f"/history/failed/{rec['id']}").raise_for_status()
+            log.info("%s: marked history %s failed (blocklisted)", self.kind, rec["id"])
+
+    def delete_file(self, file_id: int) -> None:
+        """Delete through Sonarr/Radarr, so their recycle bin applies and they know it is gone."""
+        path = "/episodefile" if self.kind == "sonarr" else "/moviefile"
+        self.client.delete(f"{path}/{file_id}").raise_for_status()
+
+    def find_item(self, path: str, map_path=lambda p: p) -> int | None:
+        """The series or movie whose folder holds `path` (a path as this container sees it)."""
+        r = self.client.get("/series" if self.kind == "sonarr" else "/movie")
+        r.raise_for_status()
+        for item in r.json():
+            folder = item.get("path") or item.get("folderPath")
+            if folder and path.startswith(map_path(folder).rstrip("/") + "/"):
+                return item["id"]
+        return None
+
     def fail_and_research(self, item_id: int, file_id: int, download_id: str | None,
                           episode_ids: list[int] | None = None) -> None:
         """Blocklist the release, delete the file, search again.
@@ -44,11 +71,8 @@ class Arr:
         recs = self.grab_records(download_id) if download_id else []
         if not recs:
             raise CannotBlocklist(f"no grab record for download {download_id!r}")
-        for rec in recs:
-            self.client.post(f"/history/failed/{rec['id']}").raise_for_status()
-            log.info("%s: marked history %s failed (blocklisted)", self.kind, rec["id"])
-        path = "/episodefile" if self.kind == "sonarr" else "/moviefile"
-        self.client.delete(f"{path}/{file_id}").raise_for_status()
+        self._mark_failed(recs)
+        self.delete_file(file_id)
         if self.kind == "sonarr":
             self.command("EpisodeSearch", episodeIds=episode_ids or [])
         else:

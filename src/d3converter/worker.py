@@ -259,6 +259,92 @@ def _tell_arr(arr: Arr, job, payload: dict, res: Result, s: Settings, report: Re
             res.status = "review"
 
 
+# Jobs whose file was left in place but that the user may want gone.
+DELETABLE = ("no_english", "review")
+
+
+class DeleteRefused(Exception):
+    """The file is not deleted; the message says why."""
+
+
+def delete_by_hand(q: Queue, s: Settings, job_id: int) -> str:
+    """Delete a rejected or needs-review file the user chose to get rid of, then tell Sonarr/Radarr.
+
+    Goes through Sonarr/Radarr where it can (their recycle bin applies), blocklisting the grab first so
+    the same release is not fetched again. Otherwise deletes the file itself and asks Sonarr/Radarr to
+    rescan the series or movie, so they see it is missing. Returns what was done.
+    """
+    job = q.get(job_id)
+    if not job:
+        raise DeleteRefused("no such job")
+    if job["status"] not in DELETABLE:
+        raise DeleteRefused("only Rejected or Needs review files can be deleted here")
+    if s.dry_run:
+        raise DeleteRefused("DRY RUN is on, so nothing is deleted")
+    path = Path(job["path"])
+    if q.newer_job_for(job_id, job["path"]):
+        raise DeleteRefused("this file was queued again after this check, so it may be a new copy; not deleted")
+    if path.exists() and job["size_before"] and path.stat().st_size != job["size_before"]:
+        raise DeleteRefused("the file has changed since it was checked (a new copy?), so it was not deleted")
+    old = q.claim(job_id, DELETABLE, "deleting")
+    if not old:
+        raise DeleteRefused("this job changed meanwhile; refresh and try again")
+    try:
+        detail = _delete_and_tell_arr(s, job, path)
+    except Exception as e:  # noqa: BLE001
+        log.exception("job %s: delete by hand failed", job_id)
+        q.set_status(job_id, old)  # put it back as it was, file may still be there
+        raise DeleteRefused(f"delete failed: {str(e)[:300]}") from e
+    q.set_status(job_id, "deleted", f"{job['detail']}; deleted by hand: {detail}")
+    log.info("job %s deleted by hand: %s", job_id, detail)
+    return detail
+
+
+def _delete_and_tell_arr(s: Settings, job: dict, path: Path) -> str:
+    payload = json.loads(job["payload"] or "{}")
+    arr = _arr(s, job["source"])
+    if not arr and job["source"] == "manual":  # queued by hand: find whose folder it is in
+        for src in ("sonarr", "radarr"):
+            a = _arr(s, src)
+            try:
+                item = a.find_item(str(path), s.map_path) if a else None
+            except Exception as e:  # noqa: BLE001
+                log.warning("%s lookup failed: %s", src, e)
+                item = None
+            if item is not None:
+                arr, payload = a, {"item_id": item}
+                break
+    notes = []
+    if arr and payload.get("download_id"):
+        try:
+            if arr.blocklist(payload["download_id"]):
+                notes.append("release blocklisted")
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"couldn't blocklist ({str(e)[:100]})")
+    if not path.exists():
+        notes.insert(0, "file was already gone")
+    else:
+        via_arr = False
+        if arr and payload.get("file_id"):
+            try:
+                arr.delete_file(payload["file_id"])
+                via_arr = not path.exists()
+            except Exception as e:  # noqa: BLE001  e.g. 404 when the file id changed; delete it ourselves
+                log.warning("job %s: %s delete failed, deleting directly: %s", job["id"], arr.kind, e)
+        if not via_arr:
+            path.unlink(missing_ok=True)
+        notes.insert(0, f"file deleted{f' by {arr.kind.title()}' if via_arr else ''}")
+    if not arr:
+        notes.append("no Sonarr/Radarr series or movie found for it, so nothing was told")
+        return ", ".join(notes)
+    try:
+        arr.rescan(payload["item_id"])
+        notes.append(f"{arr.kind.title()} asked to rescan")
+    except Exception as e:  # noqa: BLE001  the file is gone either way
+        notes.append(f"{arr.kind.title()} rescan failed: {str(e)[:200]}")
+    return ", ".join(notes)
+
+
 def run_job(q: Queue, s: Settings, job: dict) -> Result:
     """Process one queued job, tell Sonarr/Radarr, and record the outcome."""
     payload = json.loads(job["payload"])
