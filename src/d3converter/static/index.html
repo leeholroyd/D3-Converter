@@ -218,7 +218,7 @@ async function refresh(){
     const saved=st.dry_run?st.dry_run_saved_bytes:st.saved_bytes;
     $("tiles").innerHTML=[
       [gb(saved)||"0 GB", st.dry_run?"Would have saved":"Space saved"],
-      [c.done||0,"Converted"],[c.no_english||0,"Rejected (no English)"],[c.review||0,"Needs review"],[c.failed||0,"Failed"],
+      [c.done||0,"Converted"],[c.no_english||0,"Rejected (no English)"],[c.deleted||0,"Deleted"],[c.review||0,"Needs review"],[c.failed||0,"Failed"],
       [c.skipped||0,"Skipped"],[(c.queued||0)+(c.running||0),"Queued / running"]
     ].map(([n,l])=>`<div class="tile"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`).join("");
     $("running").innerHTML=running.length?running.map(runningHtml).join("<hr>"):"Idle";
