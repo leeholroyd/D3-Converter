@@ -44,7 +44,7 @@ Web UI (:8585) ──queue──▶                                            �
   `?token=` it was opened with.
 
 Job statuses: `queued`, `running`, `done` (Converted), `skipped`, `review` (Needs review: unsure,
-file untouched), `no_english` (Rejected), `failed`.
+file untouched), `no_english` (Rejected, kept in DRY RUN), `deleted`, `failed`.
 
 ## Pipeline
 

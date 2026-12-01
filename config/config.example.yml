@@ -29,5 +29,6 @@ verify:
 
 no_english_audio:
   action: fail_and_research   # fail_and_research | skip
-  # Only used when every audio track was clearly heard as another language AND the release can be
-  # blocklisted first. Borderline or silent files get status "review" and are never deleted.
+  # Only used when every audio track was clearly heard as another language. Deletes the file (via
+  # Sonarr/Radarr, else directly), rescans, and re-searches if the release could be blocklisted.
+  # Borderline or silent files get status "review" and are never deleted automatically.

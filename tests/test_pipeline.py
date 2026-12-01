@@ -121,7 +121,7 @@ def _fake_arr(handler):
     return a
 
 
-def test_fail_and_research_sends_numeric_event_type_and_blocklists_first():
+def test_blocklist_sends_numeric_event_type():
     calls = []
 
     def handler(req):
@@ -130,22 +130,9 @@ def test_fail_and_research_sends_numeric_event_type_and_blocklists_first():
             return httpx.Response(200, json={"records": [{"id": 7, "downloadId": "D", "eventType": "grabbed"}]})
         return httpx.Response(200, json={})
 
-    _fake_arr(handler).fail_and_research(1, 2, "D", [3])
+    assert _fake_arr(handler).blocklist("D") == 1
     assert calls[0][2]["eventType"] == "1"
-    assert [c[:2] for c in calls[1:]] == [("POST", "/api/v3/history/failed/7"),
-                                          ("DELETE", "/api/v3/episodefile/2"), ("POST", "/api/v3/command")]
-
-
-def test_no_delete_without_blocklist():
-    calls = []
-
-    def handler(req):
-        calls.append(req.method)
-        return httpx.Response(200, json={"records": []})
-
-    with pytest.raises(arr_mod.CannotBlocklist):
-        _fake_arr(handler).fail_and_research(1, 2, "D", [3])
-    assert "DELETE" not in calls
+    assert [c[:2] for c in calls[1:]] == [("POST", "/api/v3/history/failed/7")]
 
 
 def test_rescan_error_keeps_done():
@@ -362,6 +349,10 @@ def _fake_sonarr(media: Path, calls: list):
                 {"id": 9, "downloadId": req.url.params["downloadId"], "eventType": "grabbed"}]})
         if req.method == "DELETE" and req.url.path == "/api/v3/episodefile/55":
             media.unlink()
+        if req.url.path.endswith("/series"):
+            return httpx.Response(200, json=[{"id": 11, "path": str(media.parent)}])
+        if req.url.path.endswith("/command"):
+            calls[-1] = (req.method, req.url.path, json.loads(req.content)["name"])
         return httpx.Response(200, json={})
     return _fake_arr(handler)
 
@@ -393,26 +384,47 @@ def test_live_reject_deletes_blocklists_and_researches(tmp_path, monkeypatch):
     media, calls, res, row = _reject_run(tmp_path, monkeypatch, dry_run=False)
     assert not media.exists()
     assert calls == [("GET", "/api/v3/history"), ("POST", "/api/v3/history/failed/9"),
-                     ("DELETE", "/api/v3/episodefile/55"), ("POST", "/api/v3/command")]
-    assert row["status"] == "no_english" and "deleted, blocklisted and re-searched" in row["detail"]
+                     ("DELETE", "/api/v3/episodefile/55"), ("POST", "/api/v3/command", "RescanSeries"),
+                     ("POST", "/api/v3/command", "EpisodeSearch")]
+    assert row["status"] == "deleted"
+    assert "deleted automatically: file deleted by Sonarr, release blocklisted" in row["detail"]
+    assert "searched for another copy" in row["detail"]
 
 
 def test_dry_run_reject_keeps_file_and_says_so(tmp_path, monkeypatch):
     media, calls, res, row = _reject_run(tmp_path, monkeypatch, dry_run=True)
     assert media.exists() and calls == []
-    assert "DRY RUN: file kept" in row["detail"]
+    assert "DRY RUN: file kept" in row["detail"] and row["status"] == "no_english"
 
 
-def test_manual_reject_keeps_file_and_says_so(tmp_path, monkeypatch):
+def test_manual_reject_is_deleted_and_series_rescanned(tmp_path, monkeypatch):
     media, calls, res, row = _reject_run(tmp_path, monkeypatch, dry_run=False, source="manual")
-    assert media.exists() and calls == []
-    assert "file kept because it was queued by hand" in row["detail"]
+    assert not media.exists()
+    assert calls == [("GET", "/api/v3/series"), ("POST", "/api/v3/command", "RescanSeries")]
+    assert row["status"] == "deleted" and "Sonarr asked to rescan" in row["detail"]
 
 
-def test_reject_without_grab_record_is_review_and_kept(tmp_path, monkeypatch):
+def test_reject_without_grab_record_is_deleted_but_not_searched(tmp_path, monkeypatch):
     media, calls, res, row = _reject_run(tmp_path, monkeypatch, dry_run=False, grab=False)
-    assert media.exists() and ("DELETE", "/api/v3/episodefile/55") not in calls
-    assert row["status"] == "review" and "not deleted" in row["detail"]
+    assert not media.exists() and ("POST", "/api/v3/command", "EpisodeSearch") not in calls
+    assert ("POST", "/api/v3/command", "RescanSeries") in calls
+    assert row["status"] == "deleted" and "not searched" in row["detail"]
+
+
+def test_reject_falls_back_to_deleting_itself(tmp_path, monkeypatch):
+    def handler(req):
+        if req.method == "DELETE":
+            return httpx.Response(404)
+        return httpx.Response(200, json={"records": []})
+    fake = _fake_arr(handler)
+    media = tmp_path / "Show S01E01.mkv"
+    media.write_bytes(b"video")
+    q = Queue(tmp_path)
+    q.add(str(media), "sonarr", {"item_id": 11, "file_id": 55, "episode_ids": [101], "download_id": "X"})
+    monkeypatch.setattr(worker, "_arr", lambda _s, src: fake)
+    monkeypatch.setattr(worker, "process", lambda path, *_a, **_k: worker.Result("no_english", "no English", 5))
+    worker.run_job(q, worker.Settings(dry_run=False), q.next())
+    assert not media.exists() and q.recent(1)[0]["status"] == "deleted"
 
 
 # ---------- deleting a rejected file by hand ----------
@@ -446,7 +458,7 @@ def test_delete_by_hand_goes_through_sonarr_then_rescans(tmp_path, monkeypatch):
     assert r.status_code == 200, r.text
     assert not media.exists()
     assert calls == [("GET", "/api/v3/history"), ("POST", "/api/v3/history/failed/9"),
-                     ("DELETE", "/api/v3/episodefile/55"), ("POST", "/api/v3/command")]
+                     ("DELETE", "/api/v3/episodefile/55"), ("POST", "/api/v3/command", "RescanSeries")]
     row = q.get(jid)
     assert row["status"] == "deleted" and "deleted by hand: file deleted by Sonarr" in row["detail"]
     assert "asked to rescan" in row["detail"]

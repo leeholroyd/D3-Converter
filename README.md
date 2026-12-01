@@ -16,10 +16,13 @@ For every file Sonarr/Radarr imports it will:
    kept and only the tracks are stripped.
 6. **Replace** the original and tell Sonarr/Radarr to rescan.
 
-If every audio track is clearly heard as another language, the file is deleted, the release is
-blocklisted and Sonarr/Radarr search for another copy. If it's borderline (some English heard,
-or too little speech to judge), or the release can't be blocklisted, the file is left alone and
-the job is marked **Needs review**.
+If every audio track is clearly heard as another language, the file is deleted automatically, the
+same way as the **Delete file…** button: the release is blocklisted if there is a grab record, the
+file is deleted through Sonarr/Radarr (or by D3 if that fails, or for files queued by hand) and the
+series or movie is rescanned. Sonarr/Radarr are asked to search for another copy only when the
+release was blocklisted, so they can't fetch the same one again; otherwise they pick up a new one
+as usual. The job then shows **Deleted**. If it's borderline (some English heard, or too little
+speech to judge), the file is left alone and the job is marked **Needs review**.
 
 - Deploying with Komodo: [docs/KOMODO.md](docs/KOMODO.md)
 - Proxmox LXC + iGPU setup: [docs/LXC_SETUP.md](docs/LXC_SETUP.md)
