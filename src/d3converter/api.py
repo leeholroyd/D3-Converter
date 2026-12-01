@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse
 
 from .config import Settings
 from .jobs import Queue
+from .worker import DeleteRefused, delete_by_hand
 
 
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts", ".wmv"}
@@ -94,6 +95,15 @@ def create_app(q: Queue, s: Settings) -> FastAPI:
         if not q.move(job_id, to):
             raise HTTPException(409, "only queued jobs can be moved (it may have just started)")
         return {"moved": job_id, "to": to}
+
+    @app.post("/api/jobs/{job_id}/delete")
+    def delete_file(job_id: int, request: Request):
+        """Delete a Rejected / Needs review file by hand, then have Sonarr/Radarr rescan."""
+        check_token(request)
+        try:
+            return {"deleted": job_id, "detail": delete_by_hand(q, s, job_id)}
+        except DeleteRefused as e:
+            raise HTTPException(409, str(e))
 
     @app.get("/health")
     def health():

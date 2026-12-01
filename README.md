@@ -83,15 +83,23 @@ Open `http://<lxc-ip>:8585/` for a dashboard:
 - A box to queue a file by path.
 - A filterable history saying what was done to each file, with a **Tracks** link that shows the
   same track chips for finished jobs.
+- **Delete file…** on Rejected and Needs review rows (live mode only): deletes a file D3 left in
+  place. Click it, then **Yes, delete it** to confirm. Where the job came from a Sonarr/Radarr
+  webhook, D3 blocklists that release and deletes through Sonarr/Radarr (so their recycle bin
+  applies); otherwise it deletes the file itself. Either way it then asks Sonarr/Radarr to rescan
+  the series or movie (found by folder for hand-queued files), and they handle the missing file.
+  It refuses if the file changed or was queued again since the check, as it may be a new copy.
+  The row then shows **Deleted** with what happened.
 
-If `WEBHOOK_TOKEN` is set, the buttons that change the queue need it too: open the page as
+If `WEBHOOK_TOKEN` is set, the buttons that change the queue or delete files need it too: open the page as
 `http://<lxc-ip>:8585/?token=<value>` (bookmark that). Without it, those buttons say the token is
 missing; viewing still works.
 
 From the shell, `docker exec d3converter d3converter queue <file>...` adds files the same way.
 The queue can also be managed over HTTP (add `?token=<value>` / `&token=<value>` if a token is set):
 `GET /api/queue` lists it in order, `POST /api/queue/<id>/move?to=up|down|top|bottom` reorders,
-and `DELETE /api/queue/<id>` removes a queued job.
+and `DELETE /api/queue/<id>` removes a queued job. `POST /api/jobs/<id>/delete` deletes a
+Rejected / Needs review file as the button does.
 `d3converter process <file>` runs one file directly in the shell, without the UI or the
 Sonarr/Radarr calls.
 

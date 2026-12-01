@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   path TEXT NOT NULL,
   source TEXT NOT NULL,          -- sonarr | radarr | manual
   payload TEXT NOT NULL,         -- ids needed for rescan / fail
-  status TEXT NOT NULL DEFAULT 'queued',  -- queued|running|done|skipped|failed|no_english|review
+  status TEXT NOT NULL DEFAULT 'queued',  -- queued|running|done|skipped|failed|no_english|review|deleting|deleted
   detail TEXT DEFAULT '',
   created TEXT DEFAULT CURRENT_TIMESTAMP,
   updated TEXT DEFAULT CURRENT_TIMESTAMP
@@ -133,6 +133,36 @@ class Queue:
                                 [(n + 1, jid) for n, jid in enumerate(ids)])
             self.db.commit()
         return True
+
+    # ----- deleting a rejected file by hand -----
+
+    def get(self, job_id: int) -> dict | None:
+        with self.lock:
+            r = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return _row(r) if r else None
+
+    def newer_job_for(self, job_id: int, path: str) -> bool:
+        """True if the same file was queued again after this job (e.g. Sonarr re-grabbed it)."""
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM jobs WHERE path=? AND id>?", (path, job_id)).fetchone() is not None
+
+    def claim(self, job_id: int, allowed: tuple[str, ...], status: str) -> str | None:
+        """Atomically move a job from one of `allowed` to `status`. Returns its old status, or None."""
+        with self.lock:
+            r = self.db.execute("SELECT status FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not r or r["status"] not in allowed:
+                return None
+            n = self.db.execute("UPDATE jobs SET status=?, updated=CURRENT_TIMESTAMP WHERE id=? AND status=?",
+                                (status, job_id, r["status"])).rowcount
+            self.db.commit()
+        return r["status"] if n else None
+
+    def set_status(self, job_id: int, status: str, detail: str | None = None) -> None:
+        if detail is None:
+            self._exec("UPDATE jobs SET status=?, updated=CURRENT_TIMESTAMP WHERE id=?", (status, job_id))
+        else:
+            self._exec("UPDATE jobs SET status=?, detail=?, updated=CURRENT_TIMESTAMP WHERE id=?",
+                       (status, detail, job_id))
 
     def finish(self, job_id: int, status: str, detail: str = "", size_before: int | None = None,
                size_after: int | None = None, dry_run: bool = False) -> None:

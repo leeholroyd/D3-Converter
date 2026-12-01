@@ -39,7 +39,7 @@ td.detail{max-width:360px;color:var(--muted);word-break:break-word}
 .num{text-align:right;white-space:nowrap}
 .s-done{background:var(--okbg);color:var(--ok)}.s-failed{background:var(--badbg);color:var(--bad)}
 .s-no_english,.s-review{background:var(--warnbg);color:var(--warn)}.s-running{background:var(--infobg);color:var(--info)}
-.s-queued,.s-skipped{background:var(--greybg);color:var(--grey)}
+.s-queued,.s-skipped,.s-deleted,.s-deleting{background:var(--greybg);color:var(--grey)}
 #msg{margin-top:6px;font-size:13px}
 .steplabel{font-weight:600}
 .stepgrid{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;margin:10px 0 4px}
@@ -69,6 +69,9 @@ details summary{cursor:pointer;color:var(--accent);font-size:12px}
 .ib{padding:4px 8px;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:6px;font-weight:500;line-height:1}
 .ib:disabled{opacity:.35;cursor:default}
 .ib.del{color:var(--bad)}
+.rowact{margin-top:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.rowact .ib.del.sure{background:var(--bad);border-color:var(--bad);color:#fff}
+.rowact .warn{font-size:12px;color:var(--bad)}
 </style>
 </head>
 <body>
@@ -94,6 +97,7 @@ details summary{cursor:pointer;color:var(--accent);font-size:12px}
   <section class="card">
     <h2>History</h2>
     <div class="chips" id="chips"></div>
+    <div id="hmsg" class="muted"></div>
     <div class="tablewrap"><table>
       <thead><tr><th>When</th><th>File</th><th>Status</th><th class="num">Before</th><th class="num">After</th><th class="num">Saved</th><th>Detail</th></tr></thead>
       <tbody id="rows"></tbody>
@@ -189,8 +193,8 @@ async function queueAction(act,id){
   $("qmsg").textContent=r.ok?"":(tokenHint(r)||d.detail||"That didn't work.");
   refresh();
 }
-const LABEL={done:"Converted",no_english:"Rejected",review:"Needs review",failed:"Failed",skipped:"Skipped",queued:"Queued",running:"Running"};
-const FILTERS=[["","All"],["done","Converted"],["no_english","Rejected (no English)"],["review","Needs review"],["failed","Failed"],["skipped","Skipped"],["queued","Queued"]];
+const LABEL={done:"Converted",no_english:"Rejected",review:"Needs review",failed:"Failed",skipped:"Skipped",queued:"Queued",running:"Running",deleted:"Deleted",deleting:"Deleting…"};
+const FILTERS=[["","All"],["done","Converted"],["no_english","Rejected (no English)"],["review","Needs review"],["failed","Failed"],["skipped","Skipped"],["deleted","Deleted"],["queued","Queued"]];
 let filter="";
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
@@ -219,16 +223,42 @@ async function refresh(){
     ].map(([n,l])=>`<div class="tile"><div class="n">${esc(n)}</div><div class="l">${l}</div></div>`).join("");
     $("running").innerHTML=running.length?running.map(runningHtml).join("<hr>"):"Idle";
     if(!document.querySelector("#qlist .sure")) $("qlist").innerHTML=queueHtml(queued);  // keep a pending "Remove?"
-    $("rows").innerHTML=jobs.map(j=>{
+    dryRun=st.dry_run;
+    if(!document.querySelector("#rows .sure")) $("rows").innerHTML=jobs.map(j=>{
       const sv=j.size_before&&j.size_after?j.size_before-j.size_after:null;
       return `<tr><td>${when(j.updated)}</td><td class="file" title="${esc(j.path)}">${esc(name(j.path))}</td>
         <td>${pill(j.status)}</td><td class="num">${gb(j.size_before)}</td><td class="num">${gb(j.size_after)}</td>
         <td class="num">${sv!=null?gb(sv)+` (${Math.round(100*sv/j.size_before)}%)`:""}</td>
-        <td class="detail">${esc(j.detail)}${j.status!=="running"&&tracksHtml(j.findings)?`<details><summary>Tracks</summary>${tracksHtml(j.findings)}</details>`:""}</td></tr>`}).join("")||'<tr><td colspan="7" class="muted">Nothing yet</td></tr>';
+        <td class="detail">${esc(j.detail)}${j.status!=="running"&&tracksHtml(j.findings)?`<details><summary>Tracks</summary>${tracksHtml(j.findings)}</details>`:""}${deleteHtml(j)}</td></tr>`}).join("")||'<tr><td colspan="7" class="muted">Nothing yet</td></tr>';
     $("updated").textContent="updated "+new Date().toLocaleTimeString();
   }catch(e){ $("updated").textContent="can't reach server"; }
 }
 
+// Rejected / Needs review files were left in place. "Delete file" removes one (two clicks: the second
+// confirms), then Sonarr/Radarr rescan so they see it is missing.
+let dryRun=true;
+const DELETABLE=["no_english","review"];
+function deleteHtml(j){
+  if(!DELETABLE.includes(j.status)||dryRun) return "";
+  return `<div class="rowact"><button class="ib del" data-del="${j.id}" data-name="${esc(name(j.path))}">Delete file…</button></div>`;
+}
+function resetDelete(b){ b.classList.remove("sure"); b.textContent="Delete file…";
+  b.parentNode.querySelectorAll(".warn,.cancel").forEach(x=>x.remove()); }
+$("rows").onclick=async e=>{
+  const c=e.target.closest(".cancel"); if(c){ resetDelete(c.parentNode.querySelector("[data-del]")); refresh(); return; }
+  const b=e.target.closest("button[data-del]"); if(!b||b.disabled) return;
+  if(!b.classList.contains("sure")){
+    b.classList.add("sure"); b.textContent="Yes, delete it";
+    b.insertAdjacentHTML("afterend",`<button class="ib cancel">Cancel</button><span class="warn">Permanently deletes ${b.dataset.name}, then Sonarr/Radarr rescan.</span>`);
+    setTimeout(()=>{ if(b.isConnected&&b.classList.contains("sure")){ resetDelete(b); refresh(); } },10000);
+    return; }
+  b.disabled=true; b.textContent="Deleting…";
+  b.parentNode.querySelectorAll(".warn,.cancel").forEach(x=>x.remove());
+  const r=await fetch(withToken(`api/jobs/${b.dataset.del}/delete`),{method:"POST"});
+  const d=await r.json().catch(()=>({}));
+  $("hmsg").textContent=r.ok?`Deleted ${b.dataset.name}: ${d.detail}`:(tokenHint(r)||d.detail||"Delete didn't work.");
+  b.classList.remove("sure"); refresh();
+};
 $("qform").onsubmit=async e=>{
   e.preventDefault();
   const r=await fetch(withToken("api/queue"),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:$("qpath").value})});
