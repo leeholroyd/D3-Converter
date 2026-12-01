@@ -41,7 +41,7 @@ flowchart TD
   P --> AU[2 Audio language<br/>Whisper on 3 clips per track]
   AU --> SU[3 Subtitle language<br/>lingua on text, tag for image subs]
   SU --> PL{Plan}
-  PL -->|every track clearly not English| NE[Rejected:<br/>blocklist, delete, re-search]
+  PL -->|every track clearly not English| NE[Deleted:<br/>blocklist, delete, rescan, re-search]
   PL -->|borderline or silent| RV[Needs review<br/>file untouched]
   PL -->|HEVC/AV1, only English tracks| SKIP
   PL -->|HEVC/AV1/Dolby Vision| RM[4 Remux<br/>video copied, tracks stripped]
@@ -70,8 +70,11 @@ and reliable; lingua does the same for subtitle text. Image subtitles can't be r
 so their tag is trusted for now.
 
 **Delete only when certain.** Deleting is the one irreversible action. It needs every audio track
-heard as another language *and* a grab record to blocklist, so a re-search can't fetch the same
-release in a loop. Everything uncertain becomes **Needs review** and the file is left alone.
+heard as another language. The release is blocklisted when there is a grab record, and only then is
+a search started, so it can't fetch the same release in a loop. Without one (hand-queued files,
+manual imports) the file is still deleted and the series or movie rescanned, and Sonarr/Radarr
+re-grab in their own time. Everything uncertain becomes **Needs review** and the file is left alone
+until you press **Delete file…**.
 
 **Full-GPU encode with fallbacks.** On the Gen9 iGPU, decoding, 10-bit conversion (`vpp_qsv`) and
 HEVC encoding all on the GPU avoids copying every frame through the CPU, which was the

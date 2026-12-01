@@ -10,10 +10,6 @@ log = logging.getLogger(__name__)
 GRABBED = 1  # history eventType "grabbed" in both Sonarr and Radarr (the API wants the number)
 
 
-class CannotBlocklist(Exception):
-    """No grab record to blocklist, so a re-search could fetch the same release again."""
-
-
 class Arr:
     def __init__(self, kind: str, url: str, key: str):
         self.kind = kind  # "sonarr" | "radarr"
@@ -61,19 +57,11 @@ class Arr:
                 return item["id"]
         return None
 
-    def fail_and_research(self, item_id: int, file_id: int, download_id: str | None,
-                          episode_ids: list[int] | None = None) -> None:
-        """Blocklist the release, delete the file, search again.
-
-        Refuses (raises CannotBlocklist, leaving the file alone) unless the grab can be blocklisted
-        first, otherwise the search could download the same release and loop.
-        """
-        recs = self.grab_records(download_id) if download_id else []
-        if not recs:
-            raise CannotBlocklist(f"no grab record for download {download_id!r}")
-        self._mark_failed(recs)
-        self.delete_file(file_id)
+    def search(self, item_id: int, episode_ids: list[int] | None = None) -> None:
         if self.kind == "sonarr":
-            self.command("EpisodeSearch", episodeIds=episode_ids or [])
+            if episode_ids:
+                self.command("EpisodeSearch", episodeIds=episode_ids)
+            else:
+                self.command("SeriesSearch", seriesId=item_id)
         else:
             self.command("MoviesSearch", movieIds=[item_id])

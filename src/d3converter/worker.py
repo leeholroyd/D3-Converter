@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import encode, language
-from .arr import Arr, CannotBlocklist
+from .arr import Arr
 from .config import Settings
 from .plan import DEFAULT_SKIP_CODECS, make_plan
 from .probe import probe
@@ -239,24 +239,15 @@ def _arr(s: Settings, source: str) -> Arr | None:
 
 
 def _tell_arr(arr: Arr, job, payload: dict, res: Result, s: Settings, report: Report) -> None:
-    """Rescan after a replace, or delete and re-grab. Errors here never undo what was already done."""
+    """Rescan after a replace. Errors here never undo what was already done."""
+    if res.status != "done":
+        return
     try:
-        if res.status == "done":
-            report("replace", None, f"asking {job['source'].title()} to rescan")
-            arr.rescan(payload["item_id"])
-        elif res.status == "no_english" and s.get("no_english_audio", "action", "fail_and_research") == "fail_and_research":
-            arr.fail_and_research(payload["item_id"], payload["file_id"],
-                                  payload.get("download_id"), payload.get("episode_ids"))
-            res.detail += "; deleted, blocklisted and re-searched"
-    except CannotBlocklist as e:
-        res.status = "review"
-        res.detail += f"; not deleted because the release couldn't be blocklisted ({e})"
+        report("replace", None, f"asking {job['source'].title()} to rescan")
+        arr.rescan(payload["item_id"])
     except Exception as e:  # noqa: BLE001
         log.exception("job %s: %s call failed", job["id"], job["source"])
-        what = "rescan" if res.status == "done" else "delete and re-search"
-        res.detail += f"; {job['source'].title()} {what} failed: {str(e)[:300]}"
-        if res.status != "done":
-            res.status = "review"
+        res.detail += f"; {job['source'].title()} rescan failed: {str(e)[:300]}"
 
 
 # Jobs whose file was left in place but that the user may want gone.
@@ -300,7 +291,11 @@ def delete_by_hand(q: Queue, s: Settings, job_id: int) -> str:
     return detail
 
 
-def _delete_and_tell_arr(s: Settings, job: dict, path: Path) -> str:
+def _delete_and_tell_arr(s: Settings, job: dict, path: Path, search: bool = False) -> str:
+    """Delete the file and tell Sonarr/Radarr. The same steps for the button and for automatic rejects:
+    blocklist the grab if there is one, delete through Sonarr/Radarr (falling back to deleting the file
+    here), rescan, and with `search` look for another copy, but only once the release is blocklisted,
+    so the search can't fetch the same one again. Raises only if the file could not be removed."""
     payload = json.loads(job["payload"] or "{}")
     arr = _arr(s, job["source"])
     if not arr and job["source"] == "manual":  # queued by hand: find whose folder it is in
@@ -315,11 +310,13 @@ def _delete_and_tell_arr(s: Settings, job: dict, path: Path) -> str:
                 arr, payload = a, {"item_id": item}
                 break
     notes = []
+    blocklisted = False
     if arr and payload.get("download_id"):
         try:
-            if arr.blocklist(payload["download_id"]):
-                notes.append("release blocklisted")
+            blocklisted = arr.blocklist(payload["download_id"]) > 0
+            notes.append("release blocklisted" if blocklisted else "no grab record to blocklist")
         except Exception as e:  # noqa: BLE001
+            log.warning("job %s: blocklist failed: %s", job["id"], e)
             notes.append(f"couldn't blocklist ({str(e)[:100]})")
     if not path.exists():
         notes.insert(0, "file was already gone")
@@ -342,6 +339,14 @@ def _delete_and_tell_arr(s: Settings, job: dict, path: Path) -> str:
         notes.append(f"{arr.kind.title()} asked to rescan")
     except Exception as e:  # noqa: BLE001  the file is gone either way
         notes.append(f"{arr.kind.title()} rescan failed: {str(e)[:200]}")
+    if search and blocklisted:
+        try:
+            arr.search(payload["item_id"], payload.get("episode_ids"))
+            notes.append("searched for another copy")
+        except Exception as e:  # noqa: BLE001
+            notes.append(f"search failed: {str(e)[:200]}")
+    elif search and arr:
+        notes.append(f"not searched, as the release isn't blocklisted; {arr.kind.title()} will pick up a new one")
     return ", ".join(notes)
 
 
@@ -361,12 +366,17 @@ def run_job(q: Queue, s: Settings, job: dict) -> Result:
         action = s.get("no_english_audio", "action", "fail_and_research")
         if s.dry_run:
             res.dry_run = True
-            res.detail += "; DRY RUN: file kept (live mode would delete, blocklist and re-search)"
+            res.detail += "; DRY RUN: file kept (live mode would delete it and tell Sonarr/Radarr)"
         elif action != "fail_and_research":
             res.detail += f"; file kept (no_english_audio.action is {action!r})"
-        elif not arr:
-            who = "it was queued by hand" if job["source"] == "manual" else f"{job['source'].title()} isn't configured"
-            res.detail += f"; file kept because {who}, so there is nothing to re-grab it from"
+        else:  # the same steps as the Delete file button
+            report("replace", None, "deleting the file")
+            try:
+                res.detail += "; deleted automatically: " + _delete_and_tell_arr(s, job, Path(job["path"]), search=True)
+                res.status = "deleted"
+            except Exception as e:  # noqa: BLE001
+                log.exception("job %s: automatic delete failed", job["id"])
+                res.detail += f"; delete failed, file kept: {str(e)[:300]}"
     if arr and not s.dry_run:
         _tell_arr(arr, job, payload, res, s, report)
     log.info("job %s %s: %s", job["id"], res.status, res.detail)
